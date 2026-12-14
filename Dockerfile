@@ -3,7 +3,7 @@
 # The build stage always runs natively (--platform=$BUILDPLATFORM) and
 # cross-compiles for the requested target; Go needs no emulation for that.
 # Base images are pinned by digest (dependabot's docker ecosystem bumps them).
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 
 COPY go.mod go.sum ./

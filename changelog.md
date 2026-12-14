@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Зависимости: Go `toolchain` 1.27.4 → 1.27.5, `golang.org/x/net` 0.63.0 → 0.64.0, `golang.org/x/crypto` 0.59.0 → 0.60.0, образ сборки `golang:1.27.5`. govulncheck на 1.27.4 падал из‑за стандартной библиотеки: GO-2026-7052 и GO-2026-7051 (`net/http` и `x/net`), GO-2026-7049 (пул HTTP/2 через HTTPS-прокси), GO-2026-7039 (`mime/multipart`), GO-2026-7038 (`encoding/json`), GO-2026-7037 (разбор media type). Для работы rssam ничего не меняется.
+
 ## 0.4.1
 
 Миграций нет. Новый ключ `.env`: `ALL_QUIET_AFTER` (по умолчанию `0`, выключено).
