@@ -190,7 +190,7 @@ func (r *Runner) deliverWebhookLog(ctx context.Context, store webhookDeliverySto
 
 	payloadBytes, err := buildWebhookPayloadBytes(delCtx, time.Now().UTC())
 	if err != nil {
-		_ = store.MarkWebhookLogFailed(ctx, l.ID, nil, err.Error(), "", attempt, nil, true)
+		_ = store.MarkWebhookLogFailed(ctx, l.ID, nil, storage.RedactWebhookError(err), "", attempt, nil, true)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("dead").Inc()
 		return
 	}
@@ -224,7 +224,7 @@ func (r *Runner) deliverWebhookLog(ctx context.Context, store webhookDeliverySto
 
 	if r.SSRFGuard != nil {
 		if err := r.SSRFGuard.ValidateURL(reqURL); err != nil {
-			_ = store.MarkWebhookLogFailed(ctx, l.ID, nil, err.Error(), "", attempt, nil, true)
+			_ = store.MarkWebhookLogFailed(ctx, l.ID, nil, storage.RedactWebhookError(err), "", attempt, nil, true)
 			metrics.WebhookDeliveriesTotal.WithLabelValues("dead").Inc()
 			return
 		}
@@ -248,6 +248,8 @@ func (r *Runner) deliverWebhookLog(ctx context.Context, store webhookDeliverySto
 
 	if kind == storage.WebhookKindHTTP {
 		setWebhookHeaders(req, delCtx.Webhook.Headers)
+		// Stable across retries; a receiver must persist and enforce uniqueness.
+		req.Header.Set("X-RSSAM-Delivery", fmt.Sprint(l.ID))
 	}
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -276,6 +278,7 @@ func (r *Runner) deliverWebhookLog(ctx context.Context, store webhookDeliverySto
 		_ = store.MarkWebhookLogSent(ctx, l.ID, attempt, resp.StatusCode, "")
 		r.applyOnSuccessEntry(ctx, store, l, delCtx)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("sent").Inc()
+		observeDeliveryLag(delCtx.Feed.Type, delCtx.Entry.PublishedAt, time.Now())
 		return
 	}
 
@@ -447,6 +450,7 @@ var reservedWebhookHeaders = map[string]struct{}{
 	"Trailer":           {},
 	"Proxy-Connection":  {},
 	"X-Rssam-Signature": {},
+	"X-Rssam-Delivery":  {},
 	// Client-identity headers a receiver on our own network would trust:
 	// a webhook aimed at rssam itself must not be able to pose as a proxied
 	// browser request.
@@ -558,3 +562,23 @@ func webhookBackoffWithJitter(attempt int, base, max time.Duration) time.Duratio
 }
 
 var _ webhookDeliveryStore = (*storage.PostgresStore)(nil)
+
+// observeDeliveryLag excludes missing, future, and known synthetic dates.
+// Duplicate network deliveries after a failed status write may be counted twice.
+func observeDeliveryLag(bridge string, published *time.Time, now time.Time) {
+	if bridge == "" {
+		bridge = "unknown"
+	}
+	switch {
+	case bridge == "page":
+		metrics.DeliveryLagSkipped.WithLabelValues(bridge, "synthetic").Inc()
+	case published == nil || published.IsZero():
+		metrics.DeliveryLagSkipped.WithLabelValues(bridge, "missing").Inc()
+	case published.Before(time.Unix(0, 0)):
+		metrics.DeliveryLagSkipped.WithLabelValues(bridge, "invalid").Inc()
+	case published.After(now):
+		metrics.DeliveryLagSkipped.WithLabelValues(bridge, "future").Inc()
+	default:
+		metrics.DeliveryLag.WithLabelValues(bridge).Observe(now.Sub(*published).Seconds())
+	}
+}

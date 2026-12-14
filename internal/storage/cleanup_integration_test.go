@@ -12,7 +12,7 @@ import (
 )
 
 func TestIntegration_FeedEntryRetentionCleanup(t *testing.T) {
-	store := testStore(t)
+	store := isolatedStore(t)
 	ctx := context.Background()
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 
@@ -128,16 +128,52 @@ UPDATE feed_entry_dedup SET first_seen_at = $3 WHERE feed_id = $1 AND hash = rss
 		t.Fatalf("known dedup hash was re-inserted: n=%d inserted=%+v", n, inserted)
 	}
 
-	// The global DEDUP_RETENTION_DAYS cut-off is independent of the feed's
-	// own retention: a cut-off in the future drops every remaining row of the feed.
-	result, err = store.RunRetentionCleanup(ctx, RetentionCleanupOpts{DedupBefore: time.Now().Add(time.Hour)})
+	// Global retention preserves small feeds' hashes even past the cutoff.
+	_, err = store.RunRetentionCleanup(ctx, RetentionCleanupOpts{DedupBefore: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatalf("retention cleanup (dedup age): %v", err)
 	}
-	if result.FeedEntryDedup < 1 {
-		t.Fatalf("dedup deleted by age=%d want ≥1", result.FeedEntryDedup)
+	if err := store.db.QueryRow(ctx, `SELECT count(*) FROM feed_entry_dedup WHERE feed_id = $1`, feed.ID).Scan(&dedupCount); err != nil || dedupCount != 1 {
+		t.Fatalf("dedup rows after age cleanup=%d err=%v; want 1", dedupCount, err)
 	}
-	if err := store.db.QueryRow(ctx, `SELECT count(*) FROM feed_entry_dedup WHERE feed_id = $1`, feed.ID).Scan(&dedupCount); err != nil || dedupCount != 0 {
-		t.Fatalf("dedup rows after age cleanup=%d err=%v", dedupCount, err)
+}
+
+func TestIntegration_DedupRetainsNewest200(t *testing.T) {
+	store := isolatedStore(t)
+	ctx := context.Background()
+	hash, err := auth.HashPassword("integration-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := store.CreateUser(ctx, CreateUserParams{Username: fmt.Sprintf("dedup_%d", time.Now().UnixNano()), PasswordHash: hash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.DeleteUser(context.Background(), u.ID) })
+	feed, err := store.CreateFeed(ctx, u.ID, CreateFeedParams{FeedURL: fmt.Sprintf("https://example.com/%d", time.Now().UnixNano()), FeedType: "rss", Title: "test", IntervalMinutes: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = store.db.Exec(context.Background(), `DELETE FROM feeds WHERE id=$1`, feed.ID) })
+	_, err = store.db.Exec(ctx, `INSERT INTO feed_entry_dedup(feed_id,hash,first_seen_at)
+SELECT $1, rssam_dedup_key('test-' || i), now() - interval '100 days' + i * interval '1 second' FROM generate_series(1,250) i`, feed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.RunRetentionCleanup(ctx, RetentionCleanupOpts{DedupBefore: time.Now().Add(-30 * 24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	var min time.Time
+	if err := store.db.QueryRow(ctx, `SELECT count(*), min(first_seen_at) FROM feed_entry_dedup WHERE feed_id=$1`, feed.ID).Scan(&n, &min); err != nil {
+		t.Fatal(err)
+	}
+	if n != 200 {
+		t.Fatalf("rows=%d want 200", n)
+	}
+	var present bool
+	if err := store.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM feed_entry_dedup WHERE feed_id=$1 AND hash=rssam_dedup_key('test-51'))`, feed.ID).Scan(&present); err != nil || !present {
+		t.Fatalf("oldest retained missing: %v", err)
 	}
 }

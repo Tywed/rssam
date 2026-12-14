@@ -137,13 +137,22 @@ WHERE (feed_id, hash) IN (
 	result.FeedEntryDedup = n
 
 	if !opts.DedupBefore.IsZero() {
-		// No index on first_seen_at alone: rows are appended in time order,
-		// so the scan meets the old ones first and the LIMIT stops it.
+		// Keep at least the newest 200 hashes per feed, including ties at
+		// the boundary. The feed-local retention above remains authoritative.
 		n, err = s.deleteInBatches(ctx, `
+WITH boundaries AS MATERIALIZED (
+  SELECT f.id, b.first_seen_at
+  FROM feeds f
+  CROSS JOIN LATERAL (
+    SELECT first_seen_at FROM feed_entry_dedup
+    WHERE feed_id = f.id ORDER BY first_seen_at DESC OFFSET 199 LIMIT 1
+  ) b
+)
 DELETE FROM feed_entry_dedup
 WHERE (feed_id, hash) IN (
-  SELECT feed_id, hash FROM feed_entry_dedup
-  WHERE first_seen_at < $1
+  SELECT d.feed_id, d.hash FROM boundaries b
+  JOIN feed_entry_dedup d ON d.feed_id = b.id
+  WHERE d.first_seen_at < $1 AND d.first_seen_at < b.first_seen_at
   LIMIT $2
 )`, opts.DedupBefore.UTC(), deleteBatchSize)
 		if err != nil {

@@ -17,12 +17,13 @@ var telegramTokenPath = regexp.MustCompile(`/bot[^/"\s]+`)
 // RedactWebhookURL hides a bot token in the path and drops the query string
 // (an HTTP webhook may carry its own key there).
 func RedactWebhookURL(raw string) string {
-	if u, err := url.Parse(raw); err == nil {
-		u.RawQuery = ""
-		u.User = nil
-		raw = u.String()
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid URL]"
 	}
-	return telegramTokenPath.ReplaceAllString(raw, "/bot***")
+	u.RawQuery = ""
+	u.User = nil
+	return telegramTokenPath.ReplaceAllString(u.String(), "/bot***")
 }
 
 // RedactWebhookText hides bot tokens quoted in free text (a receiver that
@@ -62,7 +63,10 @@ func RedactFeedError(err error) string {
 		return text
 	}
 	u, perr := url.Parse(ue.URL)
-	if perr != nil || (u.RawQuery == "" && u.User == nil) {
+	if perr != nil {
+		return strings.ReplaceAll(text, ue.URL, "[invalid URL]")
+	}
+	if u.RawQuery == "" && u.User == nil {
 		return text
 	}
 	u.RawQuery = ""

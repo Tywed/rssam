@@ -30,7 +30,8 @@ const AppSettingSystemAlertState = "system_alert_state"
 type SystemAlertsConfig struct {
 	// SilentAfter mirrors FEED_SILENT_DAYS (0 = polled feeds are never
 	// silent; inbound feeds are judged by their interval_minutes).
-	SilentAfter time.Duration
+	SilentAfter   time.Duration
+	AllQuietAfter time.Duration
 	// DormantAfter mirrors FEED_DORMANT_DAYS (0 = no second tier).
 	DormantAfter time.Duration
 	// BackupDir is checked for a fresh dump ("" = no backup alert);
@@ -60,6 +61,7 @@ type systemAlertState struct {
 	Release  string         `json:"release,omitempty"`
 	Backup   bool           `json:"backup_stale,omitempty"`
 	Proxy    bool           `json:"proxy_down,omitempty"`
+	AllQuiet bool           `json:"all_quiet,omitempty"`
 	// Layout holds the bridges (feed_type) in a markup incident.
 	Layout map[string]bool `json:"layout,omitempty"`
 }
@@ -74,7 +76,7 @@ func (r *Runner) systemAlertsLoop(ctx context.Context) {
 	if r.Store == nil {
 		return
 	}
-	a := &systemAlerter{r: r, store: r.Store, cfg: r.SystemAlerts}
+	a := &systemAlerter{r: r, store: r.Store, cfg: r.SystemAlerts, started: time.Now()}
 	a.load(ctx)
 	t := time.NewTicker(systemAlertsTick)
 	defer t.Stop()
@@ -84,6 +86,7 @@ func (r *Runner) systemAlertsLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			if r.Paused() {
+				a.started = time.Now()
 				continue
 			}
 			a.pass(ctx)
@@ -98,7 +101,8 @@ type systemAlerter struct {
 	state systemAlertState
 	// seeded: the first pass after a start with no saved state only records
 	// what is already broken instead of alerting about all of it.
-	seeded bool
+	seeded  bool
+	started time.Time
 }
 
 func (a *systemAlerter) load(ctx context.Context) {
@@ -157,8 +161,16 @@ func (a *systemAlerter) pass(ctx context.Context) {
 	a.state = next
 	a.seeded = true
 	for _, m := range msgs {
+		delivered := false
 		for _, w := range hooks {
-			a.send(ctx, w, m)
+			if a.send(ctx, w, m) {
+				delivered = true
+			}
+		}
+		// Unlike the older alert classes, retry this fleet-wide incident on
+		// the next pass when every notification endpoint failed.
+		if m.Kind == "all_quiet" && !delivered {
+			a.state.AllQuiet = false
 		}
 		_ = a.store.RecordAudit(ctx, storage.AuditEvent{
 			ActorName:  "worker",
@@ -175,7 +187,7 @@ func (a *systemAlerter) pass(ctx context.Context) {
 func stateChanged(old, cur systemAlertState) bool {
 	return !sameSet(old.Paused, cur.Paused) || !sameSet(old.Silent, cur.Silent) || !sameSet(old.Webhooks, cur.Webhooks) ||
 		!sameSet(old.Dormant, cur.Dormant) || !sameSet(old.Dead, cur.Dead) || !old.DeadAt.Equal(cur.DeadAt) ||
-		old.Release != cur.Release || old.Backup != cur.Backup || old.Proxy != cur.Proxy || !maps.Equal(old.Layout, cur.Layout)
+		old.Release != cur.Release || old.Backup != cur.Backup || old.Proxy != cur.Proxy || old.AllQuiet != cur.AllQuiet || !maps.Equal(old.Layout, cur.Layout)
 }
 
 func sameSet(a, b map[int64]bool) bool {
@@ -318,6 +330,26 @@ func (a *systemAlerter) diff(ctx context.Context) ([]alertMessage, systemAlertSt
 				Details: map[string]any{"failures": st.Failures, "minutes": mins, "last_error": st.LastErr},
 			})
 		}
+	}
+	// A full quiet window after worker startup avoids reporting a planned restart
+	// or an unlogged poll-state rebuild as a fresh outage.
+	if a.cfg.AllQuietAfter > 0 && !a.started.IsZero() && time.Since(a.started) >= a.cfg.AllQuietAfter {
+		if qs, ok := a.store.(interface {
+			AllFeedsQuiet(context.Context, time.Time) (bool, error)
+		}); ok {
+			quiet, err := qs.AllFeedsQuiet(ctx, time.Now().Add(-a.cfg.AllQuietAfter))
+			if err != nil {
+				return nil, next, err
+			}
+			next.AllQuiet = quiet
+			if quiet && !a.state.AllQuiet {
+				text := fmt.Sprintf("Ни одной новой записи от активных лент за %s", a.cfg.AllQuietAfter)
+				msgs = append(msgs, alertMessage{Kind: "all_quiet", Plain: text, HTML: "<b>" + html.EscapeString(text) + "</b>", Details: map[string]any{"quiet_seconds": int64(a.cfg.AllQuietAfter.Seconds())}})
+			}
+		}
+	} else if a.cfg.AllQuietAfter > 0 {
+		// Preserve the previous incident through startup grace.
+		next.AllQuiet = a.state.AllQuiet
 	}
 	layoutMsgs, layout, err := a.layoutDiff(ctx)
 	if err != nil {
@@ -523,7 +555,7 @@ func truncateRunes(s string, n int) string {
 
 // send delivers one alert through one webhook directly (no webhook_logs row:
 // there is no entry behind it). Failures are logged only.
-func (a *systemAlerter) send(ctx context.Context, w storage.Webhook, m alertMessage) {
+func (a *systemAlerter) send(ctx context.Context, w storage.Webhook, m alertMessage) bool {
 	payload, err := json.Marshal(map[string]any{
 		"event_version": 1,
 		"event_type":    "system_alert",
@@ -533,17 +565,17 @@ func (a *systemAlerter) send(ctx context.Context, w storage.Webhook, m alertMess
 		"sent_at":       time.Now().UTC(),
 	})
 	if err != nil {
-		return
+		return false
 	}
 	out, err := storage.BuildWebhookTextOutbound(w, m.Plain, m.HTML, payload)
 	if err != nil {
-		a.r.Log.Warn("system alert: build failed", "webhook_id", w.ID, "err", err)
-		return
+		a.r.Log.Warn("system alert: build failed", "webhook_id", w.ID, "err", storage.RedactWebhookError(err))
+		return false
 	}
 	if a.r.SSRFGuard != nil {
 		if err := a.r.SSRFGuard.ValidateURL(out.URL); err != nil {
-			a.r.Log.Warn("system alert: url rejected", "webhook_id", w.ID, "err", err)
-			return
+			a.r.Log.Warn("system alert: url rejected", "webhook_id", w.ID, "err", storage.RedactWebhookError(err))
+			return false
 		}
 	}
 	timeout := a.r.Cfg.WebhookTimeout
@@ -554,7 +586,7 @@ func (a *systemAlerter) send(ctx context.Context, w storage.Webhook, m alertMess
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, out.Method, out.URL, bytes.NewReader(out.Body))
 	if err != nil {
-		return
+		return false
 	}
 	if out.Kind == storage.WebhookKindHTTP {
 		setWebhookHeaders(req, w.Headers)
@@ -568,11 +600,13 @@ func (a *systemAlerter) send(ctx context.Context, w storage.Webhook, m alertMess
 	resp, err := a.r.httpClient().Do(req)
 	if err != nil {
 		a.r.Log.Warn("system alert: send failed", "webhook_id", w.ID, "alert", m.Kind, "err", storage.RedactWebhookError(err))
-		return
+		return false
 	}
 	defer resp.Body.Close()
 	snippet := storage.RedactWebhookText(readSnippet(resp.Body, webhookResponseSnippetMaxBytes))
 	if ok, msg := storage.ProviderDeliveryOK(out.Kind, resp.StatusCode, snippet); !ok {
 		a.r.Log.Warn("system alert: rejected", "webhook_id", w.ID, "alert", m.Kind, "status", resp.StatusCode, "err", msg)
+		return false
 	}
+	return true
 }

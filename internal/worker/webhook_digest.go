@@ -133,13 +133,13 @@ func (r *Runner) deliverWebhookDigest(ctx context.Context, store webhookDigestSt
 
 	out, err := storage.BuildWebhookDigestOutbound(wh, items, time.Now().UTC())
 	if err != nil {
-		_ = store.MarkWebhookLogsFailed(ctx, ids, nil, err.Error(), "", nil, true, true)
+		_ = store.MarkWebhookLogsFailed(ctx, ids, nil, storage.RedactWebhookError(err), "", nil, true, true)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("dead").Inc()
 		return
 	}
 	if r.SSRFGuard != nil {
 		if err := r.SSRFGuard.ValidateURL(out.URL); err != nil {
-			_ = store.MarkWebhookLogsFailed(ctx, ids, nil, err.Error(), "", nil, true, true)
+			_ = store.MarkWebhookLogsFailed(ctx, ids, nil, storage.RedactWebhookError(err), "", nil, true, true)
 			metrics.WebhookDeliveriesTotal.WithLabelValues("dead").Inc()
 			return
 		}
@@ -181,6 +181,10 @@ func (r *Runner) deliverWebhookDigest(ctx context.Context, store webhookDigestSt
 		_ = store.MarkWebhookLogsSent(ctx, ids, resp.StatusCode, snippet)
 		r.applyDigestOnSuccess(ctx, wh, items)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("sent").Inc()
+		now := time.Now()
+		for _, item := range items {
+			observeDeliveryLag(item.Feed.Type, item.Entry.PublishedAt, now)
+		}
 		return
 	}
 	code := resp.StatusCode

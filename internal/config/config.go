@@ -99,6 +99,8 @@ type Config struct {
 	// FeedSilentDays: an active feed without a new item for this long is
 	// listed as "silent" in the admin dashboard (0 disables).
 	FeedSilentDays int
+	// AllQuietAfter enables a fleet-wide no-new-items alert (0 disables).
+	AllQuietAfter time.Duration
 	// FeedSilentInterval: a silent feed (FeedSilentDays) is polled this
 	// often instead of its own interval until it produces an item again
 	// (0 = own interval).
@@ -258,6 +260,7 @@ func Load() (Config, error) {
 		FeedPollLogRetentionDays: env.int("FEED_POLL_LOG_RETENTION_DAYS", 14),
 		DedupRetentionDays:       env.int("DEDUP_RETENTION_DAYS", 0),
 		FeedSilentDays:           env.int("FEED_SILENT_DAYS", 7),
+		AllQuietAfter:            env.duration("ALL_QUIET_AFTER", 0),
 		FeedSilentInterval:       env.duration("FEED_SILENT_INTERVAL", 0),
 		FeedDormantDays:          env.int("FEED_DORMANT_DAYS", 90),
 		FeedDormantInterval:      env.duration("FEED_DORMANT_INTERVAL", 0),
@@ -416,6 +419,7 @@ func (c Config) Validate() error {
 		{"MAX_POLL_INTERVAL", c.MaxPollInterval, time.Millisecond, math.MaxInt64},
 		{"ADAPTIVE_MAX_INTERVAL", c.AdaptiveMaxInterval, time.Millisecond, math.MaxInt64},
 		{"FEED_SILENT_INTERVAL", c.FeedSilentInterval, 0, math.MaxInt64},
+		{"ALL_QUIET_AFTER", c.AllQuietAfter, 0, 365 * day},
 		{"FEED_DORMANT_INTERVAL", c.FeedDormantInterval, 0, math.MaxInt64},
 		{"EDITOR_MIN_POLL_INTERVAL", c.EditorMinPollInterval, 0, c.MaxPollInterval},
 		{"WEBHOOK_TIMEOUT", c.WebhookTimeout, time.Millisecond, 300 * time.Second},

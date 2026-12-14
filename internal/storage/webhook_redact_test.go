@@ -53,3 +53,13 @@ func TestRedactFeedError(t *testing.T) {
 		t.Fatalf("plain text changed: %q", got)
 	}
 }
+
+func TestMalformedURLDoesNotLeakSecrets(t *testing.T) {
+	bad := "https://user:pass@example.invalid/%zz?token=secret"
+	err := &url.Error{Op: "Get", URL: bad, Err: errors.New("invalid URL escape")}
+	for _, got := range []string{RedactWebhookURL(bad), RedactWebhookError(err), RedactFeedError(err)} {
+		if strings.Contains(got, "secret") || strings.Contains(got, "pass") {
+			t.Fatalf("malformed URL leaked: %s", got)
+		}
+	}
+}

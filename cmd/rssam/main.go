@@ -340,6 +340,7 @@ func main() {
 		SSRFGuard:         ssrfGuard,
 		SystemAlerts: worker.SystemAlertsConfig{
 			SilentAfter:    time.Duration(cfg.FeedSilentDays) * 24 * time.Hour,
+			AllQuietAfter:  cfg.AllQuietAfter,
 			DormantAfter:   time.Duration(cfg.FeedDormantDays) * 24 * time.Hour,
 			BackupDir:      cfg.BackupDir,
 			BackupMaxAge:   cfg.BackupMaxAge,

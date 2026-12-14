@@ -143,3 +143,17 @@ ORDER BY id`)
 }
 
 var _ SystemAlertStore = (*PostgresStore)(nil)
+
+// AllFeedsQuiet returns true if there are active feeds but none has produced
+// a new item since the cutoff. A new feed starts its grace at creation.
+func (s *PostgresStore) AllFeedsQuiet(ctx context.Context, cutoff time.Time) (bool, error) {
+	var active, recent bool
+	err := s.db.QueryRow(ctx, `
+SELECT count(*) > 0, COALESCE(bool_or(GREATEST(f.created_at, COALESCE(ps.last_entry_at, f.created_at)) >= $1), false)
+FROM feeds f JOIN feed_poll_state ps ON ps.feed_id = f.id
+WHERE NOT f.manual_paused AND NOT ps.poll_paused`, cutoff).Scan(&active, &recent)
+	if err != nil {
+		return false, fmt.Errorf("all feeds quiet: %w", err)
+	}
+	return active && !recent, nil
+}

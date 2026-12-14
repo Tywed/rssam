@@ -10,6 +10,7 @@ import (
 	"rssam/internal/proxy"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,17 +18,19 @@ import (
 )
 
 type memAlertStore struct {
-	mu       sync.Mutex
-	hooks    []storage.Webhook
-	paused   []storage.SystemAlertFeed
-	silent   []storage.SystemAlertFeed
-	dormant  []storage.SystemAlertFeed
-	dead     []storage.SystemAlertFeed
-	failing  []storage.SystemAlertWebhook
-	types    []storage.FeedTypeStat
-	audit    []storage.AuditEvent
-	settings map[string]json.RawMessage
-	sets     int
+	mu          sync.Mutex
+	hooks       []storage.Webhook
+	paused      []storage.SystemAlertFeed
+	silent      []storage.SystemAlertFeed
+	dormant     []storage.SystemAlertFeed
+	dead        []storage.SystemAlertFeed
+	failing     []storage.SystemAlertWebhook
+	types       []storage.FeedTypeStat
+	audit       []storage.AuditEvent
+	settings    map[string]json.RawMessage
+	sets        int
+	allQuiet    bool
+	allQuietErr error
 }
 
 func (m *memAlertStore) ListSystemAlertWebhooks(context.Context) ([]storage.Webhook, error) {
@@ -417,5 +420,75 @@ func TestSystemAlerts_DeadFeedsOnceADay(t *testing.T) {
 	a.pass(ctx)
 	if sink.count() != 3 {
 		t.Fatalf("stable set must be quiet: sent=%d", sink.count())
+	}
+}
+
+func (m *memAlertStore) AllFeedsQuiet(context.Context, time.Time) (bool, error) {
+	return m.allQuiet, m.allQuietErr
+}
+
+func TestAllQuietAlertLifecycle(t *testing.T) {
+	store := &memAlertStore{}
+	a := newAlerter(store, SystemAlertsConfig{AllQuietAfter: 2 * time.Hour})
+	a.seeded = true
+	a.started = time.Now().Add(-time.Hour)
+	store.allQuiet = true
+	msgs, next, err := a.diff(context.Background())
+	if err != nil || next.AllQuiet {
+		t.Fatalf("startup grace: %+v %v", next, err)
+	}
+	for _, m := range msgs {
+		if m.Kind == "all_quiet" {
+			t.Fatal("alert during startup grace")
+		}
+	}
+	a.started = time.Now().Add(-3 * time.Hour)
+	msgs, next, err = a.diff(context.Background())
+	if err != nil || !next.AllQuiet {
+		t.Fatalf("no quiet state: %+v %v", next, err)
+	}
+	found := false
+	for _, m := range msgs {
+		if m.Kind == "all_quiet" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing quiet alert")
+	}
+	a.state = next
+	msgs, next, err = a.diff(context.Background())
+	if err != nil || !next.AllQuiet {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Kind == "all_quiet" {
+			t.Fatal("duplicate alert")
+		}
+	}
+	store.allQuiet = false
+	_, next, err = a.diff(context.Background())
+	if err != nil || next.AllQuiet {
+		t.Fatalf("not reset: %+v %v", next, err)
+	}
+}
+
+func TestAllQuietRetriesWhenEveryWebhookFails(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusInternalServerError)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(int(status.Load())) }))
+	defer srv.Close()
+	store := &memAlertStore{hooks: []storage.Webhook{{ID: 1, Enabled: true, Kind: storage.WebhookKindHTTP, URL: srv.URL}}, allQuiet: true}
+	a := newAlerter(store, SystemAlertsConfig{AllQuietAfter: time.Hour})
+	a.started = time.Now().Add(-2 * time.Hour)
+	a.seeded = true
+	a.pass(context.Background())
+	if a.state.AllQuiet {
+		t.Fatal("failed notification must be retried")
+	}
+	status.Store(http.StatusOK)
+	a.pass(context.Background())
+	if !a.state.AllQuiet {
+		t.Fatal("successful notification must be remembered")
 	}
 }

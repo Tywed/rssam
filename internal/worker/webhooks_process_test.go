@@ -558,3 +558,25 @@ func TestProcessWebhookLog_TransportErrorHidesBotToken(t *testing.T) {
 		t.Fatalf("last_error=%s", *got.LastError)
 	}
 }
+
+func TestHTTPDeliveryIDStableOnRetry(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("X-RSSAM-Delivery"))
+		if len(got) == 1 {
+			w.WriteHeader(500)
+		} else {
+			w.WriteHeader(200)
+		}
+	}))
+	defer srv.Close()
+	l := storage.WebhookLog{ID: 4321, EntryID: 42, Status: "pending"}
+	d := storage.WebhookDeliveryContext{Webhook: storage.Webhook{Enabled: true, URL: srv.URL, Headers: json.RawMessage(`{"X-RSSAM-Delivery":"spoof"}`)}, Entry: storage.Entry{ID: 42}}
+	store := newMemWebhookDelivery(l, d)
+	r := processTestRunner(store, 0)
+	r.processWebhookLog(context.Background(), l)
+	r.processWebhookLog(context.Background(), store.log(l.ID))
+	if len(got) != 2 || got[0] != "4321" || got[1] != got[0] {
+		t.Fatalf("delivery ids = %v", got)
+	}
+}

@@ -74,6 +74,16 @@ var (
 		Buckets: prometheus.DefBuckets,
 	})
 
+	DeliveryLag = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "rssam_delivery_lag_seconds",
+		Help:    "Time from the source-provided publication timestamp to a successful webhook delivery (one observation per entry, including digests); page timestamps are synthetic and excluded.",
+		Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 86400, 604800},
+	}, []string{"bridge"})
+	DeliveryLagSkipped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rssam_delivery_lag_skipped_total",
+		Help: "Successful deliveries excluded from publication lag by reason, counted per entry.",
+	}, []string{"bridge", "reason"})
+
 	WebhookRetriesTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "rssam_webhook_retries_total",
 		Help: "Number of webhook delivery retries scheduled.",
@@ -119,6 +129,8 @@ func Init() {
 			JobLag,
 			WebhookDeliveriesTotal,
 			WebhookDeliveryDuration,
+			DeliveryLag,
+			DeliveryLagSkipped,
 			WebhookRetriesTotal,
 			WebhookFloodWaitsTotal,
 			PanicsTotal,
