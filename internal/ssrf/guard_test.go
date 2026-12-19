@@ -211,3 +211,13 @@ func TestGuard_ValidateHost(t *testing.T) {
 		t.Fatalf("nil guard is no policy: %v", err)
 	}
 }
+
+func TestTeredoAddressBlocked(t *testing.T) {
+	g, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = g.ValidateURL("http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/"); err == nil {
+		t.Fatal("Teredo address accepted")
+	}
+}

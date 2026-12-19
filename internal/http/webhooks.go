@@ -332,6 +332,9 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, r, err, "webhook not found", "delete webhook failed")
 		return
 	}
+	if s.refresher != nil {
+		s.refresher.InvalidateFilterCache(p.UserID)
+	}
 	s.audit.Record(r, storage.AuditWebhookDelete, "webhook", id, nil)
 	writeJSON(w, http.StatusOK, listResponse[deletedDTO]{Data: deletedDTO{Deleted: true}, Total: 1})
 }

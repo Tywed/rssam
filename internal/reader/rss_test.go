@@ -179,3 +179,19 @@ func TestRSSFetcher_FollowsSetCookieRedirect(t *testing.T) {
 		t.Fatalf("entries=%+v", res.Entries)
 	}
 }
+
+func TestRSSFetcher_Empty202IsError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != `"old"` {
+			t.Errorf("lost validator: %q", r.Header.Get("If-None-Match"))
+		}
+		w.Header().Set("ETag", `"new"`)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+	f := NewRSSFetcher(&http.Client{Timeout: 2 * time.Second}, "rssam-test", nil, "")
+	result, err := f.Fetch(context.Background(), ts.URL, `"old"`, "", false, false)
+	if err == nil || result.NotModified || len(result.Entries) != 0 {
+		t.Fatalf("202 must fail, result=%+v err=%v", result, err)
+	}
+}

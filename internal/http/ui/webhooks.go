@@ -242,6 +242,9 @@ func (h *Handler) handleWebhookDelete(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if h.cfg.Refresher != nil {
+		h.cfg.Refresher.InvalidateFilterCache(p.UserID)
+	}
 	h.cfg.Audit.Record(r, storage.AuditWebhookDelete, "webhook", id, nil)
 	http.Redirect(w, r, "/ui/webhooks", http.StatusFound)
 }

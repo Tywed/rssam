@@ -290,14 +290,22 @@ WHERE id = $1 AND user_id = $2`
 }
 
 func (s *PostgresStore) DeleteWebhook(ctx context.Context, userID int64, id int64) error {
-	cmd, err := s.db.Exec(ctx, `DELETE FROM webhooks WHERE id = $1 AND user_id = $2`, id, userID)
-	if err != nil {
-		return fmt.Errorf("delete webhook: %w", err)
-	}
-	if cmd.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return withTx(ctx, s.db, func(tx pgx.Tx) error {
+		var lockedID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM webhooks WHERE id=$1 AND user_id=$2 FOR UPDATE`, id, userID).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("lock webhook: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM filter_actions a USING filters f WHERE a.filter_id=f.id AND f.user_id=$1 AND a.action_type='webhook' AND ltrim(ltrim(btrim(a.action_param), '+'), '0')=$2::bigint::text`, userID, id); err != nil {
+			return fmt.Errorf("delete webhook filter actions: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM webhooks WHERE id=$1 AND user_id=$2`, id, userID); err != nil {
+			return fmt.Errorf("delete webhook: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *PostgresStore) EnqueueWebhookLogs(ctx context.Context, webhookIDs []int64, entryID int64) error {

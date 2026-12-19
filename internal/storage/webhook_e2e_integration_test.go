@@ -136,7 +136,7 @@ func TestIntegration_WebhookOnSuccessEntry_ResolvesAcrossWebhooks(t *testing.T) 
 }
 
 // TestIntegration_WebhookLogRetention_OnlyOldRowsPurged: WEBHOOK_LOG_RETENTION_DAYS
-// removes only rows older than the cutoff, regardless of status.
+// removes old terminal rows but preserves pending work.
 func TestIntegration_WebhookLogRetention_OnlyOldRowsPurged(t *testing.T) {
 	store := testStore(t)
 	ctx := context.Background()
@@ -159,7 +159,7 @@ func TestIntegration_WebhookLogRetention_OnlyOldRowsPurged(t *testing.T) {
 	if err != nil || len(logs) != 3 {
 		t.Fatalf("logs=%d err=%v", len(logs), err)
 	}
-	// Age two of them: one sent, one still pending (retention does not care).
+	// Age two of them: one sent, one still pending (retention must keep it).
 	if err := store.MarkWebhookLogSent(ctx, logs[0].ID, 1, 200, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -174,11 +174,11 @@ func TestIntegration_WebhookLogRetention_OnlyOldRowsPurged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.WebhookLogs < 2 {
-		t.Fatalf("deleted webhook logs = %d, want >= 2", res.WebhookLogs)
+	if res.WebhookLogs < 1 {
+		t.Fatalf("deleted webhook logs = %d, want >= 1", res.WebhookLogs)
 	}
 	rest, total, err := store.ListWebhookLogs(ctx, wh.ID, 10, 0)
-	if err != nil || total != 1 || rest[0].ID != logs[2].ID {
+	if err != nil || total != 2 || (rest[0].ID != logs[1].ID && rest[1].ID != logs[1].ID) {
 		t.Fatalf("remaining logs: total=%d err=%v", total, err)
 	}
 	// The sent counter survived (persistent stats).

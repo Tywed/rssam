@@ -82,3 +82,21 @@ SELECT (SELECT count(*) FROM entries WHERE feed_id = $1),
 		t.Fatalf("log rows after relay delete: total=%d err=%v rows=%+v", total, err, rows)
 	}
 }
+
+func TestE2E_RelayFeed_TwoWebhookRecipients(t *testing.T) {
+	env := newEnv(t, map[string]string{"/two.xml": rssDocument("Two targets", []string{"ALERT two"})})
+	ctx := context.Background()
+	a := env.createWebhook(t, storage.CreateWebhookParams{Name: "first", URL: env.hooks.URL + "/first"})
+	b := env.createWebhook(t, storage.CreateWebhookParams{Name: "second", URL: env.hooks.URL + "/second"})
+	_, err := env.store.CreateFilter(ctx, storage.CreateFilterParams{UserID: env.user.ID, Name: "two", Enabled: true, FeedScope: storage.FilterFeedScopeAll, Rules: []storage.CreateFilterRuleParams{{Field: "title", Pattern: "ALERT"}}, Actions: []storage.CreateFilterActionParams{{ActionType: storage.FilterActionWebhook, ActionParam: fmt.Sprint(a.ID)}, {ActionType: storage.FilterActionWebhook, ActionParam: fmt.Sprint(b.ID)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.store.CreateFeed(ctx, env.user.ID, storage.CreateFeedParams{FeedURL: env.feeds.URL + "/two.xml", FeedType: reader.FeedTypeRSS, Title: "two", IntervalMinutes: 60, StoreMode: storage.StoreModeRelay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "both relay recipients", func() bool {
+		return len(env.receiver.byPath("/first")) == 1 && len(env.receiver.byPath("/second")) == 1
+	})
+}

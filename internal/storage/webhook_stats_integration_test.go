@@ -174,7 +174,7 @@ func TestIntegration_WebhookStatsPersistAcrossLogRetention(t *testing.T) {
 		t.Fatalf("last_sent_at must now be after last_failed_at: sent=%v failed=%v", row.LastSentAt, row.LastFailedAt)
 	}
 
-	// Retention wipes every log of this webhook; the counters must not move.
+	// Retention removes terminal logs but keeps the remaining pending row.
 	if _, err := store.db.Exec(ctx, `UPDATE webhook_logs SET created_at = now() - interval '400 days' WHERE webhook_id = $1`, wh.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestIntegration_WebhookStatsPersistAcrossLogRetention(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
-	if _, total, err := store.ListWebhookLogs(ctx, wh.ID, 10, 0); err != nil || total != 0 {
+	if _, total, err := store.ListWebhookLogs(ctx, wh.ID, 10, 0); err != nil || total != 1 {
 		t.Fatalf("logs after retention: total=%d err=%v", total, err)
 	}
 	row, err = store.GetAdminWebhook(ctx, owner.ID, wh.ID)
@@ -195,7 +195,7 @@ func TestIntegration_WebhookStatsPersistAcrossLogRetention(t *testing.T) {
 	if row.SentCount != 3 || row.FailedCount != 1 || row.LastSentAt == nil || row.LastFailedAt == nil || row.LastError == "" {
 		t.Fatalf("stats lost after retention: %+v", row)
 	}
-	if row.Sent24h != 0 || row.RetryingCount != 0 || row.QueueDueCount != 0 {
+	if row.Sent24h != 0 || row.RetryingCount != 1 || row.QueueDueCount != 0 {
 		t.Fatalf("queue counters must follow the logs: %+v", row)
 	}
 

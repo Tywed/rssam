@@ -46,7 +46,33 @@ func (c *Client) ListBrandVideos(ctx context.Context, st FetchState) ([]VideoIte
 }
 
 func (c *Client) listViaBrandPage(ctx context.Context, st FetchState) ([]VideoItem, string, error) {
+	switch normalizeVideoType(st.VideoType) {
+	case "plot":
+		return c.listBrandHTMLPage(ctx, st, true)
+	case "episode":
+		return c.listBrandHTMLPage(ctx, st, false)
+	default:
+		episodes, title, epErr := c.listBrandHTMLPage(ctx, st, false)
+		plots, plotTitle, plotErr := c.listBrandHTMLPage(ctx, st, true)
+		if epErr != nil && plotErr != nil {
+			return nil, "", epErr
+		}
+		if title == "" {
+			title = plotTitle
+		}
+		items := mergeVideoItems(episodes, plots)
+		sortVideoItems(items)
+		if st.Limit > 0 && len(items) > st.Limit {
+			items = items[:st.Limit]
+		}
+		return items, title, nil
+	}
+}
+func (c *Client) listBrandHTMLPage(ctx context.Context, st FetchState, plots bool) ([]VideoItem, string, error) {
 	pageURL := BrandPageURL(c.config().BrandBaseURL, st.BrandID)
+	if plots {
+		pageURL += "/plots"
+	}
 	if c.guard != nil {
 		if err := c.guard.ValidateURL(pageURL); err != nil {
 			return nil, "", err
@@ -75,7 +101,7 @@ func (c *Client) listViaBrandPage(ctx context.Context, st FetchState) ([]VideoIt
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("smotrim: unexpected status %d", resp.StatusCode)
 	}
-	return ExtractVideosFromBrandHTML(body, time.Now(), st.VideoType, st.Limit)
+	return extractBrandHTML(body, time.Now(), st.VideoType, st.Limit, st.BrandID)
 }
 
 func (c *Client) listViaGraphQL(ctx context.Context, st FetchState) ([]VideoItem, string, error) {

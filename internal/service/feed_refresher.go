@@ -405,9 +405,13 @@ func (r *FeedRefresher) refreshLoaded(ctx context.Context, feed storage.Feed, ma
 		var insertedEntries []storage.Entry
 		inserted, insertedEntries, metaStored, err = r.storeFetched(ctx, feed, subs, res.Entries, &meta)
 		if err != nil {
-			return 0, r.failPoll(ctx, feed, subs, now, started, res.BridgeState, err, ErrCreateEntries, false)
+			// The source cursor belongs to the uncommitted entries: never advance it on a storage failure.
+			return 0, r.failPoll(ctx, feed, subs, now, started, reader.BridgeState{}, err, ErrCreateEntries, false)
 		}
-		r.afterStore(ctx, feed, subs, insertedEntries)
+		// Relay delivery rows are committed together with the entries.
+		if r.storeMode(feed) != storage.StoreModeRelay || !metaStored {
+			r.afterStore(ctx, feed, subs, insertedEntries)
+		}
 	}
 	if silent && meta.NewEntries > 0 {
 		// The feed woke up: back to its own interval from this poll on.
@@ -631,6 +635,7 @@ type feedSubs struct {
 	feedID int64
 	done   bool
 	subs   []storage.Subscription
+	err    error
 }
 
 func (s *feedSubs) get(ctx context.Context) []storage.Subscription {
@@ -644,6 +649,7 @@ func (s *feedSubs) get(ctx context.Context) []storage.Subscription {
 	subs, err := s.r.Subscribers.ListFeedSubscribers(ctx, s.feedID)
 	if err != nil {
 		s.r.logger().Error("list feed subscribers failed", "feed_id", s.feedID, "err", err)
+		s.err = err
 		return nil
 	}
 	s.subs = subs

@@ -61,6 +61,7 @@ var defaultBlockedCIDRs = []string{
 	"::/128",          // unspecified
 	"::1/128",
 	"100::/64",      // discard-only (RFC 6666)
+	"2001::/32",     // Teredo tunnels encapsulate IPv4 (RFC 4380)
 	"2001:2::/48",   // benchmarking (RFC 5180)
 	"2001:db8::/32", // documentation (RFC 3849)
 	"3fff::/20",     // documentation (RFC 9637)

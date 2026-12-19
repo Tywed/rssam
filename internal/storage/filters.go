@@ -552,6 +552,10 @@ func insertFilterActions(ctx context.Context, tx pgx.Tx, userID, filterID int64,
 		if err := checkFilterActionRef(ctx, tx, userID, actionType, param); err != nil {
 			return err
 		}
+		if actionType == FilterActionWebhook || actionType == FilterActionLabel {
+			id, _ := strconv.ParseInt(param, 10, 64)
+			param = strconv.FormatInt(id, 10)
+		}
 		const q = `INSERT INTO filter_actions(filter_id, action_type, action_param, priority) VALUES ($1, $2, $3, $4)`
 		if _, err := tx.Exec(ctx, q, filterID, actionType, param, a.Priority); err != nil {
 			return fmt.Errorf("insert filter action: %w", err)
@@ -574,12 +578,12 @@ func checkFilterActionRef(ctx context.Context, q querier, userID int64, actionTy
 	if err != nil || id <= 0 {
 		return fmt.Errorf("%w: %s id %q", ErrInvalidReference, actionType, param)
 	}
-	var ok bool
-	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+table+` WHERE id = $1 AND user_id = $2)`, id, userID).Scan(&ok); err != nil {
+	var found int64
+	if err := q.QueryRow(ctx, `SELECT id FROM `+table+` WHERE id = $1 AND user_id = $2 FOR KEY SHARE`, id, userID).Scan(&found); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s %d is not yours", ErrInvalidReference, actionType, id)
+		}
 		return fmt.Errorf("check filter action ref: %w", err)
-	}
-	if !ok {
-		return fmt.Errorf("%w: %s %d is not yours", ErrInvalidReference, actionType, id)
 	}
 	return nil
 }

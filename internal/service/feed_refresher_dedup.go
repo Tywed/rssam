@@ -81,6 +81,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 	fresh = len(freshEntries)
 	type subscriberFilters struct {
 		filters  []storage.Filter
+		sub      storage.Subscription
 		matchCtx filter.MatchContext
 	}
 	var perSub []subscriberFilters
@@ -95,17 +96,34 @@ func (r *FeedRefresher) processEntriesFiltered(
 			}
 			perSub = append(perSub, subscriberFilters{
 				filters:  filters,
+				sub:      sub,
 				matchCtx: filter.MatchContext{FeedID: feedID, CategoryID: feed.CategoryID},
 			})
 		}
 	}
 
+	if relay && subs.err != nil {
+		return 0, nil, 0, false, fmt.Errorf("list subscribers: %w", subs.err)
+	}
+
 	queryHits := make([][]map[string]bool, len(perSub))
 	for i, sf := range perSub {
-		queryHits[i] = r.queryHitsBestEffort(ctx, feedID, sf.filters, freshEntries)
+		if relay {
+			items := make([]storage.QueryMatchItem, len(freshEntries))
+			for k, e := range freshEntries {
+				items[k] = filter.QueryItemFromEntry(e)
+			}
+			queryHits[i], err = filter.QueryHits(ctx, r.Queries, sf.filters, items)
+			if err != nil {
+				return 0, nil, 0, false, fmt.Errorf("evaluate query rules: %w", err)
+			}
+		} else {
+			queryHits[i] = r.queryHitsBestEffort(ctx, feedID, sf.filters, freshEntries)
+		}
 	}
 
 	wantedParams := make([]storage.CreateEntryParams, 0, len(freshParams))
+	relayRecipients := make(map[string][]storage.RelayWebhookRecipient)
 	for i, e := range freshEntries {
 		p := freshParams[i]
 		wanted := false
@@ -115,9 +133,37 @@ func (r *FeedRefresher) processEntriesFiltered(
 				matchCtx.QueryHits = queryHits[j][i]
 			}
 			matches, matchErr := r.Engine.MatchEntryWithContext(e, matchCtx, sf.filters)
+			if matchErr != nil && relay {
+				return 0, nil, 0, false, fmt.Errorf("match filters: %w", matchErr)
+			}
 			if matchErr == nil && len(matches) > 0 {
 				wanted = true
-				break
+				if !relay {
+					break
+				}
+				ids := make(map[int64]bool)
+				for _, m := range matches {
+					ids[m.FilterID] = true
+				}
+				for _, f := range sf.filters {
+					if !ids[f.ID] {
+						continue
+					}
+					for _, a := range f.Actions {
+						if strings.EqualFold(strings.TrimSpace(a.ActionType), storage.FilterActionWebhook) {
+							if id, ok := filter.ParseActionParamID(a.ActionParam); ok {
+								relayRecipients[p.Hash] = append(relayRecipients[p.Hash], storage.RelayWebhookRecipient{UserID: sf.sub.UserID, WebhookID: id})
+							}
+						}
+					}
+				}
+			}
+		}
+		if wanted && relay {
+			for _, sub := range subs.get(ctx) {
+				if sub.WebhookID != nil {
+					relayRecipients[p.Hash] = append(relayRecipients[p.Hash], storage.RelayWebhookRecipient{UserID: sub.UserID, WebhookID: *sub.WebhookID})
+				}
 			}
 		}
 		if wanted {
@@ -130,7 +176,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 	if w, ok := r.Entries.(filteredPollWriter); ok {
 		meta.NewEntries = fresh
 		inserted, insertedEntries, err = w.StoreFilteredPoll(ctx, storage.FilteredPollParams{
-			FeedID: feedID, Entries: wantedParams, Dedup: toDedup, Relay: relay, Meta: meta,
+			FeedID: feedID, Entries: wantedParams, Dedup: toDedup, Relay: relay, Meta: meta, RelayRecipients: relayRecipients,
 		})
 		if err != nil {
 			return 0, nil, fresh, false, err

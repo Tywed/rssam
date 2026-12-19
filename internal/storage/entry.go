@@ -39,12 +39,15 @@ func (s *PostgresStore) CreateEntries(ctx context.Context, feedID int64, entries
 // FilteredPollParams is what a poll of a filtered or relay feed leaves
 // behind: the items that matched a filter as entries, the hashes of the
 // rest, and the feed's refresh metadata.
+type RelayWebhookRecipient struct{ UserID, WebhookID int64 }
+
 type FilteredPollParams struct {
-	FeedID  int64
-	Entries []CreateEntryParams
-	Dedup   []FeedEntryDedupParams
-	Relay   bool
-	Meta    *UpdateFeedRefreshMetaParams
+	FeedID          int64
+	Entries         []CreateEntryParams
+	Dedup           []FeedEntryDedupParams
+	Relay           bool
+	RelayRecipients map[string][]RelayWebhookRecipient
+	Meta            *UpdateFeedRefreshMetaParams
 }
 
 // StoreFilteredPoll writes all of FilteredPollParams in one transaction:
@@ -63,6 +66,24 @@ func (s *PostgresStore) StoreFilteredPoll(ctx context.Context, params FilteredPo
 		inserted, insertedEntries, err = s.createEntries(ctx, tx, params.FeedID, params.Entries, params.Relay)
 		if err != nil {
 			return err
+		}
+		if params.Relay && params.RelayRecipients != nil {
+			for _, e := range insertedEntries {
+				for _, recipient := range params.RelayRecipients[e.Hash] {
+					_, err := tx.Exec(ctx, `INSERT INTO webhook_logs(webhook_id,entry_id,feed_id,status,attempt,next_retry_at)
+                SELECT w.id, $1, $2, 'pending', 0, CASE WHEN w.digest_minutes > 0 THEN date_bin(make_interval(mins => w.digest_minutes), now(), $5::timestamptz) + make_interval(mins => w.digest_minutes) ELSE now() END
+                FROM webhooks w WHERE w.id=$3 AND w.user_id=$4 ON CONFLICT (webhook_id,entry_id) DO NOTHING`, e.ID, params.FeedID, recipient.WebhookID, recipient.UserID, DigestWindowOrigin(time.Now()))
+					if err != nil {
+						return fmt.Errorf("enqueue relay delivery: %w", err)
+					}
+				}
+				// No delivery target is a deliberate hash-only result, not an orphan.
+				_, err := tx.Exec(ctx, `WITH gone AS (DELETE FROM entries en WHERE en.id=$1 AND NOT EXISTS (SELECT 1 FROM webhook_logs WHERE entry_id=en.id) RETURNING feed_id,hash)
+              INSERT INTO feed_entry_dedup(feed_id,hash) SELECT feed_id,rssam_dedup_key(hash) FROM gone WHERE hash<>'' ON CONFLICT DO NOTHING`, e.ID)
+				if err != nil {
+					return fmt.Errorf("dedup undeliverable relay entry: %w", err)
+				}
+			}
 		}
 		if _, err := recordFeedEntryDedup(ctx, tx, params.FeedID, params.Dedup); err != nil {
 			return err

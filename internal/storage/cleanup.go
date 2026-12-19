@@ -53,8 +53,9 @@ func (s *PostgresStore) RunRetentionCleanup(ctx context.Context, opts RetentionC
 	n, err = s.deleteInBatches(ctx, `
 DELETE FROM webhook_logs
 WHERE id IN (
-  SELECT id FROM webhook_logs
-  WHERE created_at < $1
+  SELECT done.id FROM webhook_logs done
+  WHERE done.created_at < $1 AND done.status NOT IN ('pending', 'failed')
+    AND NOT EXISTS (SELECT 1 FROM webhook_logs active WHERE active.entry_id=done.entry_id AND active.status IN ('pending','failed'))
   LIMIT $2
 )`, opts.WebhookLogsBefore.UTC(), deleteBatchSize)
 	if err != nil {
@@ -114,6 +115,7 @@ WHERE id IN (
   JOIN feeds f ON e.feed_id = f.id
   WHERE f.entry_retention_days IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM user_entries ue WHERE ue.entry_id = e.id AND ue.starred)
+    AND NOT EXISTS (SELECT 1 FROM webhook_logs wl WHERE wl.entry_id=e.id AND wl.status IN ('pending','failed'))
     AND e.created_at < $1::timestamptz - (f.entry_retention_days * INTERVAL '1 day')
   LIMIT $2
 )`, now, deleteBatchSize)
@@ -188,6 +190,7 @@ WHERE id IN (
       WHERE s.feed_id = e.feed_id
         AND NOT EXISTS (SELECT 1 FROM user_entries x WHERE x.entry_id = e.id AND x.user_id = s.user_id AND x.status = '`+EntryStatusRemoved+`' AND x.updated_at < $1))
     AND NOT EXISTS (SELECT 1 FROM user_entries x WHERE x.entry_id = e.id AND x.starred)
+    AND NOT EXISTS (SELECT 1 FROM webhook_logs wl WHERE wl.entry_id=e.id AND wl.status IN ('pending','failed'))
   LIMIT $2
 )`, before, deleteBatchSize)
 	if err != nil {
@@ -195,7 +198,7 @@ WHERE id IN (
 	}
 	n, err := s.deleteInBatches(ctx, `
 DELETE FROM entries
-WHERE id IN (SELECT id FROM entries WHERE removed_at < $1 LIMIT $2)`, before, deleteBatchSize)
+WHERE id IN (SELECT e.id FROM entries e WHERE e.removed_at < $1 AND NOT EXISTS (SELECT 1 FROM webhook_logs wl WHERE wl.entry_id=e.id AND wl.status IN ('pending','failed')) LIMIT $2)`, before, deleteBatchSize)
 	return total + n, err
 }
 

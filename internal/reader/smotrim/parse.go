@@ -13,7 +13,7 @@ import (
 	"rssam/internal/bridge/v1"
 )
 
-var nuxtPayloadRe = regexp.MustCompile(`(?s)<script[^>]*type="application/json"[^>]*>(\[\[.*?\])\s*</script>`)
+var nuxtPayloadRe = regexp.MustCompile(`(?s)<script[^>]*type="application/json"[^>]*>(\[.*?\])\s*</script>`)
 
 type VideoItem struct {
 	PublicID     int64
@@ -33,6 +33,10 @@ type VideoItem struct {
 type nuxtArray []json.RawMessage
 
 func ExtractVideosFromBrandHTML(body []byte, now time.Time, videoType string, limit int) ([]VideoItem, string, error) {
+	return extractBrandHTML(body, now, videoType, limit, "")
+}
+
+func extractBrandHTML(body []byte, now time.Time, videoType string, limit int, brandID string) ([]VideoItem, string, error) {
 	m := nuxtPayloadRe.FindSubmatch(body)
 	if len(m) < 2 {
 		return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "__NUXT__"}
@@ -41,9 +45,64 @@ func ExtractVideosFromBrandHTML(body []byte, now time.Time, videoType string, li
 	if err := json.Unmarshal(m[1], &arr); err != nil {
 		return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "__NUXT__", Err: err}
 	}
-	root := arr.resolve(1, map[int]struct{}{})
+	rootIndex := 1
+	if len(arr) > 0 && strings.HasPrefix(strings.TrimSpace(string(arr[0])), "{") {
+		rootIndex = 0
+	}
+	root := arr.resolve(rootIndex, map[int]struct{}{})
 	brandTitle := findBrandTitle(root)
-	items := collectVideoItems(root, now)
+	videosRoot := root
+	if rootIndex == 0 {
+		obj, ok := root.(map[string]any)
+		if !ok {
+			return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "__NUXT__"}
+		}
+		data, ok := obj["data"].(map[string]any)
+		if !ok {
+			return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "__NUXT__"}
+		}
+		var target any
+		for key, value := range data {
+			var id string
+			if strings.HasPrefix(key, "brand-episodes-") {
+				rest := strings.TrimPrefix(key, "brand-episodes-")
+				id, _, _ = strings.Cut(rest, ":")
+			} else if strings.HasPrefix(key, "brand-") && strings.Contains(key, "-plots-page-") {
+				rest := strings.TrimPrefix(key, "brand-")
+				id, _, _ = strings.Cut(rest, "-plots-page-")
+			} else {
+				continue
+			}
+			if brandID != "" && id != brandID {
+				continue
+			}
+			if target != nil {
+				return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "ambiguous brand episodes"}
+			}
+			target = value
+		}
+		if target == nil {
+			return nil, "", &bridge.LayoutError{Bridge: "smotrim", Marker: "brand episodes"}
+		}
+		videosRoot = target
+		// brand-67725-plots-page-1 shares the brand-id prefix with the brand
+		// record, and map order is random. Skip the video list; keep a title
+		// only when the object actually has one.
+		for key, value := range data {
+			if brandID == "" || !strings.HasPrefix(key, "brand-"+brandID+"-") || strings.Contains(key, "-plots-page-") {
+				continue
+			}
+			m, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t := stringFromAny(m["title"]); t != "" {
+				brandTitle = t
+				break
+			}
+		}
+	}
+	items := collectVideoItems(videosRoot, now)
 	items = filterVideoType(items, videoType)
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].PublishedAt.Equal(items[j].PublishedAt) {
@@ -163,6 +222,16 @@ func collectVideoItems(root any, now time.Time) []VideoItem {
 			VideoType:   normalizeVideoType(stringFromAny(m["videoType"])),
 			Duration:    formatDuration(m["duration"], m["durationSeconds"]),
 			Thumbnail:   firstImageLink(m["images"]),
+		}
+		if item.Thumbnail == "" {
+			if pics, ok := m["pictures"].(map[string]any); ok {
+				if splash, ok := pics["splashscreen"].(map[string]any); ok {
+					item.Thumbnail = stringFromAny(splash["large"])
+				}
+			}
+		}
+		if item.PublishedAt.IsZero() {
+			item.PublishedAt = parseAnyTime(m["airDateRaw"], m["airDate"])
 		}
 		if item.VideoType == "" {
 			if t := stringFromAny(m["type"]); t != "" {
