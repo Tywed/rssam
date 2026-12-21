@@ -28,11 +28,15 @@ type filteredPollWriter interface {
 	StoreFilteredPoll(ctx context.Context, params storage.FilteredPollParams) (int, []storage.Entry, error)
 }
 
-// processEntriesFiltered is the filtered/relay path: a new item becomes an
-// entry only when it matches a filter of at least one subscriber (the
-// entry is then shared by all of them and the actions run in afterStore);
-// otherwise only its hash is kept. metaStored reports that meta went into
-// the same transaction.
+// processEntriesFiltered is the filtered/relay path. In filtered mode a new
+// item becomes an entry only when it matches a filter. In relay mode it is
+// also kept when a subscriber has a webhook: that webhook is a delivery
+// target of its own and does not wait for a filter. Filter webhook actions
+// are still added when a filter matches. With neither a filter match nor a
+// subscription webhook, only the hash is kept. A relay filter match that
+// names no webhook still goes through as an entry so the store can collapse
+// it when the insert finds no delivery row. metaStored reports that meta
+// went into the same transaction.
 func (r *FeedRefresher) processEntriesFiltered(
 	ctx context.Context,
 	feed storage.Feed,
@@ -126,7 +130,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 	relayRecipients := make(map[string][]storage.RelayWebhookRecipient)
 	for i, e := range freshEntries {
 		p := freshParams[i]
-		wanted := false
+		matched := false
 		for j, sf := range perSub {
 			matchCtx := sf.matchCtx
 			if queryHits[j] != nil {
@@ -137,7 +141,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 				return 0, nil, 0, false, fmt.Errorf("match filters: %w", matchErr)
 			}
 			if matchErr == nil && len(matches) > 0 {
-				wanted = true
+				matched = true
 				if !relay {
 					break
 				}
@@ -159,14 +163,19 @@ func (r *FeedRefresher) processEntriesFiltered(
 				}
 			}
 		}
-		if wanted && relay {
+		// The subscription webhook delivers this item whether or not a
+		// filter matched. It is not added in filtered mode: there the
+		// webhook only follows items a filter already kept.
+		hasSubWebhook := false
+		if relay {
 			for _, sub := range subs.get(ctx) {
 				if sub.WebhookID != nil {
+					hasSubWebhook = true
 					relayRecipients[p.Hash] = append(relayRecipients[p.Hash], storage.RelayWebhookRecipient{UserID: sub.UserID, WebhookID: *sub.WebhookID})
 				}
 			}
 		}
-		if wanted {
+		if matched || hasSubWebhook {
 			wantedParams = append(wantedParams, p)
 		} else {
 			toDedup = append(toDedup, storage.FeedEntryDedupParams{Hash: p.Hash})

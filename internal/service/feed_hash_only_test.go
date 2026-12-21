@@ -171,6 +171,91 @@ func TestFeedRefresherPerFeedHashOnly(t *testing.T) {
 	}
 }
 
+// memFilteredPoll records the relay poll the refresher hands to the store,
+// including which webhooks were named for each hash.
+type memFilteredPoll struct {
+	memEntryCreate
+	dedup *memDedupStore
+	last  storage.FilteredPollParams
+}
+
+func (m *memFilteredPoll) StoreFilteredPoll(ctx context.Context, p storage.FilteredPollParams) (int, []storage.Entry, error) {
+	m.last = p
+	n, entries, err := m.CreateEntries(ctx, p.FeedID, p.Entries)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(p.Dedup) > 0 {
+		if _, err := m.dedup.RecordFeedEntryDedup(ctx, p.FeedID, p.Dedup); err != nil {
+			return n, entries, err
+		}
+	}
+	return n, entries, nil
+}
+
+func whPtr(id int64) *int64 { return &id }
+
+func TestRelaySubscriptionWebhookWithoutFilterMatch(t *testing.T) {
+	dedup := &memDedupStore{}
+	entries := &memFilteredPoll{dedup: dedup}
+	filters := &memFilterList{filters: []storage.Filter{{
+		ID: 9, UserID: 1, Enabled: true, FeedScope: storage.FilterFeedScopeAll,
+		Rules:   []storage.FilterRule{{Field: "title", Pattern: "match", Op: "regex"}},
+		Actions: []storage.FilterAction{{ActionType: storage.FilterActionWebhook, ActionParam: "3"}},
+	}}}
+	r := &FeedRefresher{Dedup: dedup, Entries: entries, Filters: filters, Engine: filter.New(filter.Config{})}
+	feed := storage.Feed{ID: 1, OwnerID: 1, StoreMode: storage.StoreModeRelay}
+	sub := storage.Subscription{UserID: 1, FeedID: feed.ID, WebhookID: whPtr(6)}
+
+	_, _, _, _, err := r.processEntriesFiltered(context.Background(), feed, fixedSubs(r, feed.ID, sub), []storage.CreateEntryParams{
+		{Title: "other item", Hash: "h-plain", URL: "https://example.com/1"},
+		{Title: "match item", Hash: "h-hit", URL: "https://example.com/2"},
+	}, true, &storage.UpdateFeedRefreshMetaParams{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries.last.Dedup) != 0 {
+		t.Fatalf("dedup=%+v, both items have a delivery target", entries.last.Dedup)
+	}
+	got := map[string][]int64{}
+	for hash, rec := range entries.last.RelayRecipients {
+		for _, rc := range rec {
+			got[hash] = append(got[hash], rc.WebhookID)
+		}
+	}
+	if len(got["h-plain"]) != 1 || got["h-plain"][0] != 6 {
+		t.Fatalf("plain recipients=%v, want subscription webhook 6", got["h-plain"])
+	}
+	if len(got["h-hit"]) != 2 || got["h-hit"][0] != 3 || got["h-hit"][1] != 6 {
+		t.Fatalf("matched recipients=%v, want filter webhook 3 then subscription webhook 6", got["h-hit"])
+	}
+
+	// No subscription webhook: the unmatched item collapses to a hash, the
+	// filter match is still delivered.
+	dedup = &memDedupStore{}
+	entries = &memFilteredPoll{dedup: dedup}
+	r.Dedup, r.Entries = dedup, entries
+	_, _, _, _, err = r.processEntriesFiltered(context.Background(), feed, fixedSubs(r, feed.ID, storage.Subscription{UserID: 1, FeedID: feed.ID}), []storage.CreateEntryParams{
+		{Title: "other item", Hash: "h-plain", URL: "https://example.com/1"},
+		{Title: "match item", Hash: "h-hit", URL: "https://example.com/2"},
+	}, true, &storage.UpdateFeedRefreshMetaParams{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries.last.Dedup) != 1 || entries.last.Dedup[0].Hash != "h-plain" {
+		t.Fatalf("dedup=%+v, want the unmatched item", entries.last.Dedup)
+	}
+	if len(entries.last.Entries) != 1 || entries.last.Entries[0].Hash != "h-hit" {
+		t.Fatalf("entries=%+v, want the filter match", entries.last.Entries)
+	}
+	if rec := entries.last.RelayRecipients["h-hit"]; len(rec) != 1 || rec[0].WebhookID != 3 {
+		t.Fatalf("matched recipients=%+v, want filter webhook 3", rec)
+	}
+	if rec := entries.last.RelayRecipients["h-plain"]; len(rec) != 0 {
+		t.Fatalf("plain recipients=%+v, want none", rec)
+	}
+}
+
 func TestStoreMode(t *testing.T) {
 	r := &FeedRefresher{StoreEntriesMode: "full"}
 	if got := r.storeMode(storage.Feed{StoreMode: storage.StoreModeFiltered}); got != storage.StoreModeFiltered {
