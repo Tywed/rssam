@@ -28,7 +28,9 @@ type Entry struct {
 	Author      *string
 	PublishedAt *time.Time
 	Hash        string
-	Enclosures  []Enclosure
+	// LegacyHash is an optional previous dedup key used for a one-time transition.
+	LegacyHash string
+	Enclosures []Enclosure
 }
 
 // Enclosure is an attached media file.

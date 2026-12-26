@@ -177,3 +177,14 @@ func TestCompress_JSONGzippedWhenAccepted(t *testing.T) {
 		t.Fatal("expected gzip content-encoding for json")
 	}
 }
+
+func TestAcceptsGzipQuality(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{{"gzip;q=0", false}, {"xgzip", false}, {"br, *;q=1", true}, {"*;q=1, gzip;q=0", false}, {"gzip;q=0.5", true}, {"gzip;q=oops", false}} {
+		if got := acceptsGzip([]string{tc.value}); got != tc.want {
+			t.Errorf("%q: got %v", tc.value, got)
+		}
+	}
+}

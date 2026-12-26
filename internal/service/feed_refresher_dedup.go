@@ -106,7 +106,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 		}
 	}
 
-	if relay && subs.err != nil {
+	if subs.err != nil {
 		return 0, nil, 0, false, fmt.Errorf("list subscribers: %w", subs.err)
 	}
 

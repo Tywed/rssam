@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"rssam/internal/filter"
 	"rssam/internal/reader"
 	"rssam/internal/storage"
 )
@@ -53,7 +54,7 @@ func TestEmpty202FailsPollAndPreservesValidators(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer ts.Close()
-	feed := storage.Feed{ID: 8, OwnerID: 1, FeedURL: ts.URL, FeedType: "rss", IntervalMinutes: 5, ETag: `"old"`, BridgeState: []byte(`{"rss":{"body":"old"}}`)}
+	feed := storage.Feed{ID: 8, OwnerID: 1, FeedURL: ts.URL, FeedType: "rss", IntervalMinutes: 5, ETag: `"old"`, BridgeState: []byte(`{"rss":{"body":"old","identity_v2":true}}`)}
 	handler := reader.NewRSSHandler(reader.NewRSSFetcher(ts.Client(), "test", nil, ""))
 	r, fs, pl, _ := newStatusRefresher(handler, feed)
 	for i := 0; i < 2; i++ {
@@ -66,5 +67,38 @@ func TestEmpty202FailsPollAndPreservesValidators(t *testing.T) {
 	}
 	if fs.feed.ETag != `"old"` {
 		t.Fatalf("etag changed: %q", fs.feed.ETag)
+	}
+}
+
+type subscriberFailure struct{}
+
+func (subscriberFailure) ListFeedSubscribers(context.Context, int64) ([]storage.Subscription, error) {
+	return nil, errors.New("db unavailable")
+}
+func TestFilteredSubscriberFailureDoesNotRememberHashes(t *testing.T) {
+	d := &memDedupStore{}
+	e := &memFilteredPoll{dedup: d}
+	r := &FeedRefresher{Dedup: d, Entries: e, Filters: &memFilterList{}, Engine: filter.New(filter.Config{}), Subscribers: subscriberFailure{}}
+	f := storage.Feed{ID: 1}
+	_, _, _, _, err := r.processEntriesFiltered(context.Background(), f, &feedSubs{r: r, feedID: 1}, []storage.CreateEntryParams{{Hash: "x"}}, false, &storage.UpdateFeedRefreshMetaParams{}, false)
+	if err == nil || len(d.recorded) != 0 {
+		t.Fatalf("err=%v recorded=%v", err, d.recorded)
+	}
+}
+func TestManualRSSRefreshBypassesConditionalHeaders(t *testing.T) {
+	var etag, modified string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		etag = r.Header.Get("If-None-Match")
+		modified = r.Header.Get("If-Modified-Since")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><title>one</title><link>https://example.com/a</link></item></channel></rss>`))
+	}))
+	defer ts.Close()
+	f := storage.Feed{ID: 8, FeedURL: ts.URL, FeedType: "rss", ETag: `"old"`, LastModified: "Mon, 02 Jan 2006 15:04:05 GMT", IntervalMinutes: 5, BridgeState: []byte(`{"rss":{"body":"old","identity_v2":true}}`)}
+	r, _, _, _ := newStatusRefresher(reader.NewRSSHandler(reader.NewRSSFetcher(ts.Client(), "", nil, "")), f)
+	if _, err := r.RefreshFeedManual(context.Background(), f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if etag != "" || modified != "" {
+		t.Fatalf("sent conditional headers %q %q", etag, modified)
 	}
 }

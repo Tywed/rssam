@@ -98,32 +98,49 @@ func (h *Handler) fetch(ctx context.Context, feedURL string, st FetchState) (Fet
 	lastEnd := st.LastEndTime
 	win := ComputeTimeWindow(lastEnd, h.config().DefaultLookback, h.config().Overlap, now)
 
-	body, apiErr, err := h.client.Search(ctx, SearchParams{
-		Query:     query,
-		Count:     h.config().DefaultCount,
-		StartTime: win.StartTime,
-		EndTime:   win.EndTime,
-	})
-	if err != nil {
-		return FetchResult{}, err
-	}
-	if apiErr != nil {
-		if apiErr.ErrorCode == 6 {
-			until := now.Add(h.config().RateLimitCooldown)
-			st.RateLimitedUntil = &until
-			h.setQueryRateLimit(query, until)
-			return FetchResult{State: st}, fmt.Errorf("vk: rate limited (error %d)", apiErr.ErrorCode)
+	// Follow VK's opaque next_from token, retaining the original time window.
+	// If the limit is reached or a token repeats, fail without advancing the
+	// cursor rather than permanently skip an unseen page.
+	const maxSearchPages = 10
+	next := ""
+	seen := map[string]bool{}
+	var entries []bridge.Entry
+	for page := 0; page < maxSearchPages; page++ {
+		body, apiErr, err := h.client.Search(ctx, SearchParams{
+			Query: query, Count: h.config().DefaultCount,
+			StartTime: win.StartTime, EndTime: win.EndTime, StartFrom: next,
+		})
+		if err != nil {
+			return FetchResult{}, err
 		}
-		return FetchResult{}, mapAPIError(apiErr, now, h.config().RateLimitCooldown)
-	}
-
-	ownerNames := buildOwnerNames(body.Profiles, body.Groups)
-	entries := make([]bridge.Entry, 0, len(body.Items))
-	for _, post := range body.Items {
-		if ShouldSkipPost(int64(post.Date), lastEnd) {
-			continue
+		if apiErr != nil {
+			if apiErr.ErrorCode == 6 {
+				until := now.Add(h.config().RateLimitCooldown)
+				st.RateLimitedUntil = &until
+				h.setQueryRateLimit(query, until)
+				return FetchResult{State: st}, fmt.Errorf("vk: rate limited (error %d)", apiErr.ErrorCode)
+			}
+			return FetchResult{}, mapAPIError(apiErr, now, h.config().RateLimitCooldown)
 		}
-		entries = append(entries, entryFromPost(post, ownerNames))
+		ownerNames := buildOwnerNames(body.Profiles, body.Groups)
+		for _, post := range body.Items {
+			// The overlapping time window intentionally reaches before the
+			// cursor: storage dedup, not timestamp, identifies old posts.
+			entries = append(entries, entryFromPost(post, ownerNames))
+		}
+		if body.NextFrom == "" {
+			// VK may stop exposing further results at its search cap. A full
+			// last allowed page is ambiguous, so do not advance the cursor.
+			if page == maxSearchPages-1 && len(body.Items) >= h.config().DefaultCount {
+				return FetchResult{}, fmt.Errorf("vk: search pagination limit reached")
+			}
+			break
+		}
+		if seen[body.NextFrom] || page == maxSearchPages-1 {
+			return FetchResult{}, fmt.Errorf("vk: search pagination incomplete")
+		}
+		seen[body.NextFrom] = true
+		next = body.NextFrom
 	}
 
 	st.LastEndTime = win.EndTime

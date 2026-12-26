@@ -234,9 +234,6 @@ func (h *Handler) fetch(ctx context.Context, feedURL string, st FetchState) (Fet
 
 	entries := make([]bridge.Entry, 0, len(parsed.Messages))
 	for _, msg := range parsed.Messages {
-		if ShouldSkipMessage(msg.Time, lastEnd) {
-			continue
-		}
 		entries = append(entries, EntryFromMessage(channel, msg))
 	}
 

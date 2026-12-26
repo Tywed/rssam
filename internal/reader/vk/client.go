@@ -82,6 +82,7 @@ type SearchParams struct {
 	Count     int
 	StartTime int64
 	EndTime   int64
+	StartFrom string
 }
 
 func (c *Client) Search(ctx context.Context, p SearchParams) (*searchResponseBody, *apiError, error) {
@@ -98,6 +99,9 @@ func (c *Client) Search(ctx context.Context, p SearchParams) (*searchResponseBod
 	q.Set("count", strconv.Itoa(count))
 	q.Set("start_time", strconv.FormatInt(p.StartTime, 10))
 	q.Set("end_time", strconv.FormatInt(p.EndTime, 10))
+	if p.StartFrom != "" {
+		q.Set("start_from", p.StartFrom)
+	}
 	return c.call(ctx, newsfeedSearchPath, q)
 }
 

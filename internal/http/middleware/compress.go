@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -28,7 +29,8 @@ func Compress(enabled bool) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Add("Vary", "Accept-Encoding")
+			if !acceptsGzip(r.Header.Values("Accept-Encoding")) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -36,7 +38,6 @@ func Compress(enabled bool) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			w.Header().Add("Vary", "Accept-Encoding")
 			gzw := &gzipResponseWriter{
 				ResponseWriter: w,
 				gz:             pool.Get().(*gzip.Writer),
@@ -46,6 +47,40 @@ func Compress(enabled bool) func(http.Handler) http.Handler {
 			next.ServeHTTP(gzw, r)
 		})
 	}
+}
+
+// Explicit gzip takes precedence over wildcard; q=0 forbids it.
+func acceptsGzip(headers []string) bool {
+	explicit, wildcard := -1.0, -1.0
+	for _, header := range headers {
+		for _, part := range strings.Split(header, ",") {
+			pieces := strings.Split(part, ";")
+			name := strings.ToLower(strings.TrimSpace(pieces[0]))
+			if name != "gzip" && name != "*" {
+				continue
+			}
+			q := 1.0
+			for _, p := range pieces[1:] {
+				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					var err error
+					q, err = strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil || q < 0 || q > 1 {
+						q = 0
+					}
+				}
+			}
+			if name == "gzip" {
+				explicit = q
+			} else {
+				wildcard = q
+			}
+		}
+	}
+	if explicit >= 0 {
+		return explicit > 0
+	}
+	return wildcard > 0
 }
 
 type gzipResponseWriter struct {

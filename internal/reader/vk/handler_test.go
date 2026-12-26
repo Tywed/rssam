@@ -108,7 +108,7 @@ func TestHandler_Fetch_SkipsOldPosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Entries) != 1 || res.Entries[0].Title != "new" {
+	if len(res.Entries) != 2 || res.Entries[1].Title != "new" {
 		t.Fatalf("entries=%+v", res.Entries)
 	}
 }
@@ -186,5 +186,55 @@ func TestHandler_Search_APIErrors(t *testing.T) {
 	}
 	if _, err := h.DiscoverTitle(context.Background(), "https://vk.com/tass"); !errors.Is(err, ErrMissingToken) {
 		t.Fatalf("empty token wall title: %v", err)
+	}
+}
+
+func TestSearchPaginationAndRepeatedToken(t *testing.T) {
+	for _, repeat := range []bool{false, true} {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			token := r.URL.Query().Get("start_from")
+			if calls == 1 && token != "" {
+				t.Errorf("first token=%q", token)
+			}
+			if calls > 1 && token != "next" {
+				t.Errorf("token=%q", token)
+			}
+			next := ""
+			if calls == 1 || repeat {
+				next = "next"
+			}
+			_ = json.NewEncoder(w).Encode(searchResponse{Response: &searchResponseBody{NextFrom: next, Items: []wallPost{{ID: calls, OwnerID: 1, Date: 100, Text: "post"}}}})
+		}))
+		client := &Client{http: srv.Client(), cfg: Config{AccessToken: "tok"}, apiURL: srv.URL}
+		h := NewHandler(client, Config{AccessToken: "tok"})
+		res, err := h.fetch(context.Background(), "vk-search://test", FetchState{LastEndTime: 150})
+		srv.Close()
+		if repeat {
+			if err == nil || res.State.LastEndTime != 0 {
+				t.Fatalf("repeat err=%v state=%+v", err, res.State)
+			}
+		} else if err != nil || len(res.Entries) != 2 || calls != 2 {
+			t.Fatalf("err=%v entries=%d calls=%d", err, len(res.Entries), calls)
+		}
+	}
+}
+
+func TestSearchPaginationFailureDoesNotAdvanceCursor(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			_, _ = w.Write([]byte(`{"response":{"next_from":"next","items":[]}}`))
+			return
+		}
+		http.Error(w, "failed", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	h := NewHandler(&Client{http: srv.Client(), cfg: Config{AccessToken: "tok"}, apiURL: srv.URL}, Config{AccessToken: "tok"})
+	res, err := h.fetch(context.Background(), "vk-search://test", FetchState{LastEndTime: 150})
+	if err == nil || res.State.LastEndTime != 0 || len(res.Entries) != 0 {
+		t.Fatalf("err=%v result=%+v", err, res)
 	}
 }

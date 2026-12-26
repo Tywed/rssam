@@ -318,12 +318,16 @@ func (r *FeedRefresher) refreshLoaded(ctx context.Context, feed storage.Feed, ma
 		}
 	}()
 
+	etagRequest, lastModifiedRequest := feed.ETag, feed.LastModified
+	if manual {
+		etagRequest, lastModifiedRequest = "", ""
+	}
 	res, fetchErr := r.Registry.Fetch(ctx, reader.FetchRequest{
 		FeedURL:       feed.FeedURL,
 		FeedType:      feed.FeedType,
 		UserAgent:     feed.UserAgent,
-		ETag:          feed.ETag,
-		LastModified:  feed.LastModified,
+		ETag:          etagRequest,
+		LastModified:  lastModifiedRequest,
 		BridgeState:   bridgeState,
 		FetchViaProxy: feed.FetchViaProxy,
 		TLSInsecure:   feed.TLSInsecure,
@@ -448,7 +452,7 @@ func (r *FeedRefresher) refreshLoaded(ctx context.Context, feed storage.Feed, ma
 // fullRefetchState strips every shortcut a manual refresh must not take:
 // the RSS body hash, the item-set hash and the Max and Telegram cursors.
 func fullRefetchState(feed *storage.Feed, st reader.BridgeState) reader.BridgeState {
-	st = st.With(reader.FeedTypeRSS, nil)
+	st = reader.RSSFullRefetchState(st)
 	feed.ItemsHash = ""
 	switch reader.NormalizeFeedType(feed.FeedType) {
 	case reader.FeedTypeMax:
@@ -546,6 +550,42 @@ func (r *FeedRefresher) storeFetched(ctx context.Context, feed storage.Feed, sub
 	sanitized := strings.TrimSpace(feed.BlockedRules) != "" || strings.TrimSpace(feed.KeepRules) != ""
 	if sanitized {
 		reader.SanitizeEntries(fetched)
+	}
+	// On the first RSS poll after the identity upgrade, seed new identity
+	// hashes only for items already known under their old keys. Recording
+	// these aliases first is safe even if the subsequent poll transaction
+	// fails: they represent items already delivered or explicitly deduped.
+	var legacy []string
+	for _, e := range fetched {
+		if e.LegacyHash != "" && e.LegacyHash != e.Hash {
+			legacy = append(legacy, e.LegacyHash)
+		}
+	}
+	if len(legacy) > 0 {
+		if r.Dedup == nil {
+			return 0, nil, false, fmt.Errorf("dedup store required for RSS identity transition")
+		}
+		known, e := r.Dedup.FilterKnownEntryHashes(ctx, feed.ID, legacy)
+		if e != nil {
+			return 0, nil, false, fmt.Errorf("check legacy RSS identities: %w", e)
+		}
+		aliases := make([]storage.FeedEntryDedupParams, 0, len(known))
+		claimed := make(map[string]bool, len(known))
+		for _, item := range fetched {
+			if item.Hash != item.LegacyHash && item.LegacyHash != "" {
+				if _, ok := known[item.LegacyHash]; ok && !claimed[item.LegacyHash] {
+					// The old scheme could store only one item per legacy key.
+					// Never suppress every new GUID that shares that key.
+					claimed[item.LegacyHash] = true
+					aliases = append(aliases, storage.FeedEntryDedupParams{Hash: item.Hash})
+				}
+			}
+		}
+		if len(aliases) > 0 {
+			if _, e := r.Dedup.RecordFeedEntryDedup(ctx, feed.ID, aliases); e != nil {
+				return 0, nil, false, fmt.Errorf("save legacy RSS identities: %w", e)
+			}
+		}
 	}
 	entries := reader.ApplyFeedRules(fetched, feed.BlockedRules, feed.KeepRules)
 	entries = reader.ApplyURLRewriteRules(entries, feed.RewriteRules)

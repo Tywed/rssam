@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/mmcdole/gofeed"
+	gofeedjson "github.com/mmcdole/gofeed/json"
 )
 
 type FetchResult struct {
@@ -39,6 +41,7 @@ type FetchResult struct {
 // BodyHash is matched locally for sources that answer 200 to everything.
 type FetchParams struct {
 	FeedURL      string
+	UserAgent    string
 	ETag         string
 	LastModified string
 	BodyHash     string
@@ -101,7 +104,7 @@ func parseRetryAfter(h string, now time.Time) time.Time {
 		if secs <= 0 {
 			return time.Time{}
 		}
-		return now.Add(min(time.Duration(secs)*time.Second, maxServerDelay))
+		return now.Add(time.Duration(min(secs, int(maxServerDelay/time.Second))) * time.Second)
 	}
 	if t, err := http.ParseTime(h); err == nil && t.After(now) {
 		return now.Add(min(t.Sub(now), maxServerDelay))
@@ -128,11 +131,11 @@ func cacheFreshUntil(h http.Header, now time.Time) time.Time {
 			continue
 		}
 		if k == "s-maxage" {
-			d = time.Duration(secs) * time.Second
+			d = time.Duration(min(secs, int(maxServerDelay/time.Second))) * time.Second
 			break
 		}
 		if d == 0 {
-			d = time.Duration(secs) * time.Second
+			d = time.Duration(min(secs, int(maxServerDelay/time.Second))) * time.Second
 		}
 	}
 	if d == 0 {
@@ -165,7 +168,7 @@ func feedTTL(head []byte, now time.Time) time.Time {
 	if err != nil || mins <= 0 {
 		return time.Time{}
 	}
-	return now.Add(min(time.Duration(mins)*time.Minute, maxServerDelay))
+	return now.Add(time.Duration(min(mins, int(maxServerDelay/time.Minute))) * time.Minute)
 }
 
 // MaxFeedBodyBytes caps how much of a feed document is read, so one hostile
@@ -181,7 +184,35 @@ var ErrFeedTooLarge = errors.New("feed body exceeds size limit")
 func newFeedParser() *gofeed.Parser {
 	p := gofeed.NewParser()
 	p.RSSTranslator = &gofeed.DefaultRSSTranslator{DisableContentImageScan: true}
+	p.JSONTranslator = plainTextJSONTranslator{}
 	return p
+}
+
+// JSON Feed content_text and summary are plain text, not HTML.
+type plainTextJSONTranslator struct{}
+
+func (plainTextJSONTranslator) Translate(source interface{}) (*gofeed.Feed, error) {
+	result, err := (&gofeed.DefaultJSONTranslator{}).Translate(source)
+	if err != nil {
+		return nil, err
+	}
+	jf, ok := source.(*gofeedjson.Feed)
+	if !ok {
+		return result, nil
+	}
+	for i, item := range jf.Items {
+		if item == nil || i >= len(result.Items) {
+			continue
+		}
+		plain := func(s string) string {
+			return strings.ReplaceAll(html.EscapeString(strings.TrimSpace(s)), "\n", "<br>")
+		}
+		if item.ContentHTML == "" && item.ContentText != "" {
+			result.Items[i].Content = plain(item.ContentText)
+		}
+		result.Items[i].Description = plain(item.Summary)
+	}
+	return result, nil
 }
 
 func parseLimitedFeed(parser *gofeed.Parser, r io.Reader) (*gofeed.Feed, error) {
@@ -238,8 +269,12 @@ func (f *RSSFetcher) FetchWith(ctx context.Context, p FetchParams) (FetchResult,
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("create request: %w", err)
 	}
-	if f.userAgent != "" {
-		req.Header.Set("User-Agent", f.userAgent)
+	ua := strings.TrimSpace(p.UserAgent)
+	if ua == "" {
+		ua = f.userAgent
+	}
+	if ua != "" {
+		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, application/json, text/xml, */*")
 	if etag != "" {
@@ -432,7 +467,16 @@ func normalizeItem(it *gofeed.Item) bridge.Entry {
 	}
 
 	title := strings.TrimSpace(it.Title)
-	hash := model.DedupHashFromURL(url)
+	legacyHash := model.DedupHashFromURL(url)
+	hash := legacyHash
+	if guid := strings.TrimSpace(it.GUID); guid != "" {
+		hash = model.DedupHashFromString("rss:guid:" + guid)
+	} else if url == "" {
+		// A feed with neither a GUID nor a link cannot provide a stable ID.
+		// The content fingerprint is the best available fallback; editing it
+		// can therefore legitimately produce another item.
+		hash = model.DedupHashFromString("rss:fallback:" + title + "\x00" + content + "\x00" + it.Published + "\x00" + it.Updated)
+	}
 
 	var encs []bridge.Enclosure
 	for _, enc := range it.Enclosures {
@@ -463,6 +507,7 @@ func normalizeItem(it *gofeed.Item) bridge.Entry {
 		Author:      author,
 		PublishedAt: pub,
 		Hash:        hash,
+		LegacyHash:  legacyHash,
 		Enclosures:  encs,
 	}
 }

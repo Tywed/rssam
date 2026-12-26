@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"rssam/internal/model"
+
+	"github.com/mmcdole/gofeed"
 )
 
 const sampleRSS = `<?xml version="1.0" encoding="UTF-8" ?>
@@ -193,5 +195,69 @@ func TestRSSFetcher_Empty202IsError(t *testing.T) {
 	result, err := f.Fetch(context.Background(), ts.URL, `"old"`, "", false, false)
 	if err == nil || result.NotModified || len(result.Entries) != 0 {
 		t.Fatalf("202 must fail, result=%+v err=%v", result, err)
+	}
+}
+
+func TestRSSHandlerUserAgentOverride(t *testing.T) {
+	var got string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		_, _ = w.Write([]byte(sampleRSS))
+	}))
+	defer ts.Close()
+	h := NewRSSHandler(NewRSSFetcher(ts.Client(), "global", nil, ""))
+	if _, err := h.Fetch(context.Background(), FetchRequest{FeedURL: ts.URL, UserAgent: "feed-agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if got != "feed-agent" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := h.Fetch(context.Background(), FetchRequest{FeedURL: ts.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if got != "global" {
+		t.Fatalf("fallback %q", got)
+	}
+}
+func TestRSSJSONPlainTextPreserved(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"https://jsonfeed.org/version/1.1","title":"test","items":[{"id":"1","content_text":"one <tag> & two\nnext"},{"id":"2","summary":"<summary>"},{"id":"3","content_html":"<b>html</b>","content_text":"not shown"}]}`))
+	}))
+	defer ts.Close()
+	f := NewRSSFetcher(ts.Client(), "", nil, "")
+	res, err := f.Fetch(context.Background(), ts.URL, "", "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"one &lt;tag&gt; &amp; two<br>next", "&lt;summary&gt;", "<b>html</b>"} {
+		if got := SanitizeHTML(res.Entries[i].Content); got != want {
+			t.Fatalf("%d got %q want %q", i, got, want)
+		}
+	}
+}
+func TestRSSServerDelayOverflow(t *testing.T) {
+	now := time.Now()
+	const huge = "9223372037"
+	if got := parseRetryAfter(huge, now); !got.Equal(now.Add(maxServerDelay)) {
+		t.Fatalf("retry %s", got.Sub(now))
+	}
+	if got := cacheFreshUntil(http.Header{"Cache-Control": []string{"max-age=" + huge}}, now); !got.Equal(now.Add(maxServerDelay)) {
+		t.Fatalf("cache %s", got.Sub(now))
+	}
+	if got := feedTTL([]byte("<ttl>9999999999</ttl>"), now); !got.Equal(now.Add(maxServerDelay)) {
+		t.Fatalf("ttl %s", got.Sub(now))
+	}
+}
+
+func TestRSSIdentityGuidAndFallback(t *testing.T) {
+	a := normalizeItem(&gofeed.Item{GUID: "id1", Link: "https://example.com/shared", Title: "one"})
+	b := normalizeItem(&gofeed.Item{GUID: "id2", Link: "https://example.com/shared", Title: "two"})
+	if a.Hash == b.Hash || a.LegacyHash != b.LegacyHash {
+		t.Fatalf("guid identity: %+v %+v", a, b)
+	}
+	c := normalizeItem(&gofeed.Item{Title: "first"})
+	d := normalizeItem(&gofeed.Item{Title: "second"})
+	if c.Hash == d.Hash || c.LegacyHash != d.LegacyHash {
+		t.Fatalf("fallback identity %+v %+v", c, d)
 	}
 }

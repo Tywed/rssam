@@ -10,7 +10,8 @@ import (
 // hash of the last body, so a source that never answers 304 is still
 // recognised as unchanged without parsing.
 type rssState struct {
-	Body string `json:"body,omitempty"`
+	Body       string `json:"body,omitempty"`
+	IdentityV2 bool   `json:"identity_v2,omitempty"`
 }
 
 // RSSHandler adapts RSSFetcher to the Handler interface.
@@ -40,11 +41,16 @@ func (h *RSSHandler) Fetch(ctx context.Context, req FetchRequest) (FetchResponse
 	}
 	var prev rssState
 	_ = decodeRSSState(req.BridgeState, &prev)
+	etag, modified, body := req.ETag, req.LastModified, prev.Body
+	if !prev.IdentityV2 {
+		etag, modified, body = "", "", ""
+	}
 	res, err := h.Fetcher.FetchWith(ctx, FetchParams{
 		FeedURL:      req.FeedURL,
-		ETag:         req.ETag,
-		LastModified: req.LastModified,
-		BodyHash:     prev.Body,
+		UserAgent:    req.UserAgent,
+		ETag:         etag,
+		LastModified: modified,
+		BodyHash:     body,
 		UseProxy:     req.FetchViaProxy,
 		TLSInsecure:  req.TLSInsecure,
 	})
@@ -52,8 +58,13 @@ func (h *RSSHandler) Fetch(ctx context.Context, req FetchRequest) (FetchResponse
 		return FetchResponse{}, err
 	}
 	state := req.BridgeState
-	if res.BodyHash != "" && res.BodyHash != prev.Body {
-		state = state.With(FeedTypeRSS, bridge.EncodeState(rssState{Body: res.BodyHash}))
+	if !res.NotModified && res.BodyHash != "" {
+		if prev.IdentityV2 {
+			for i := range res.Entries {
+				res.Entries[i].LegacyHash = ""
+			}
+		}
+		state = state.With(FeedTypeRSS, bridge.EncodeState(rssState{Body: res.BodyHash, IdentityV2: true}))
 	}
 	return FetchResponse{
 		Entries:      res.Entries,
@@ -68,4 +79,12 @@ func (h *RSSHandler) Fetch(ctx context.Context, req FetchRequest) (FetchResponse
 
 func decodeRSSState(state BridgeState, into *rssState) error {
 	return bridge.DecodeState(state.Raw(FeedTypeRSS), into)
+}
+
+// RSSFullRefetchState invalidates the body cache while retaining identity migration state.
+func RSSFullRefetchState(state BridgeState) BridgeState {
+	var current rssState
+	_ = decodeRSSState(state, &current)
+	current.Body = ""
+	return state.With(FeedTypeRSS, bridge.EncodeState(current))
 }

@@ -275,7 +275,12 @@ func (r *Runner) deliverWebhookLog(ctx context.Context, store webhookDeliverySto
 		r.floodStreaks.reset(l.WebhookID)
 		// The body of a successful delivery (Telegram echoes the whole
 		// message back) is not kept: the log row only needs it for diagnosis.
-		_ = store.MarkWebhookLogSent(ctx, l.ID, attempt, resp.StatusCode, "")
+		if err := store.MarkWebhookLogSent(ctx, l.ID, attempt, resp.StatusCode, ""); err != nil {
+			if r.Log != nil {
+				r.Log.Error("webhook delivery: save sent status failed", "log_id", l.ID, "err", err)
+			}
+			return
+		}
 		r.applyOnSuccessEntry(ctx, store, l, delCtx)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("sent").Inc()
 		observeDeliveryLag(delCtx.Feed.Type, delCtx.Entry.PublishedAt, time.Now())

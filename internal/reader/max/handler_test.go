@@ -96,11 +96,11 @@ func TestHandler_Fetch_Incremental(t *testing.T) {
 	if gotAfter == "" {
 		t.Fatal("expected after query param")
 	}
-	if len(res.Entries) != 1 {
-		t.Fatalf("entries=%d, want 1 skipped old message", len(res.Entries))
+	if len(res.Entries) != 2 {
+		t.Fatalf("entries=%d, want both overlap messages", len(res.Entries))
 	}
-	if res.Entries[0].Title != "new" {
-		t.Fatalf("title=%q", res.Entries[0].Title)
+	if res.Entries[1].Title != "new" {
+		t.Fatalf("title=%q", res.Entries[1].Title)
 	}
 	if res.State.LastEndTimeMs <= lastEnd {
 		t.Fatalf("expected cursor advance, state=%+v", res.State)

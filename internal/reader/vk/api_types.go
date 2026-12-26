@@ -13,6 +13,7 @@ type apiError struct {
 }
 
 type searchResponseBody struct {
+	NextFrom string     `json:"next_from"`
 	Items    []wallPost `json:"items"`
 	Profiles []profile  `json:"profiles"`
 	Groups   []group    `json:"groups"`

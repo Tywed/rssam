@@ -243,3 +243,18 @@ func TestLogoutAndRoot(t *testing.T) {
 		t.Fatalf("after logout: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }
+
+func TestAdminDeleteFromFeedDetailReturnsToList(t *testing.T) {
+	e := newAdminActionsEnv(t, true)
+	form := url.Values{"csrf_token": []string{e.token}}
+	req := httptest.NewRequest(http.MethodPost, "/ui/admin/feeds/1/delete", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Referer", "http://example.com/ui/admin/feeds/1")
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: e.sid})
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/ui/admin/feeds" {
+		t.Fatalf("status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+}

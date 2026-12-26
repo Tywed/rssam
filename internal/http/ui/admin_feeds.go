@@ -485,7 +485,11 @@ func (h *Handler) handleAdminFeedDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	h.cfg.Audit.Record(r, storage.AuditFeedDelete, "feed", id, map[string]any{"url": feed.FeedURL, "owner_id": feed.OwnerID})
-	http.Redirect(w, r, adminFeedsRedirect(r), http.StatusFound)
+	target := adminFeedsRedirect(r)
+	if target != "/ui/admin/feeds" && !strings.HasPrefix(target, "/ui/admin/feeds?") {
+		target = "/ui/admin/feeds"
+	}
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (h *Handler) handleAdminFeedHashEntries(w http.ResponseWriter, r *http.Request) {

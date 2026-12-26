@@ -178,7 +178,12 @@ func (r *Runner) deliverWebhookDigest(ctx context.Context, store webhookDigestSt
 	ok, failMsg := storage.ProviderDeliveryOK(out.Kind, resp.StatusCode, snippet)
 	if ok {
 		r.floodStreaks.reset(l.WebhookID)
-		_ = store.MarkWebhookLogsSent(ctx, ids, resp.StatusCode, snippet)
+		if err := store.MarkWebhookLogsSent(ctx, ids, resp.StatusCode, snippet); err != nil {
+			if r.Log != nil {
+				r.Log.Error("webhook digest: save sent status failed", "log_id", l.ID, "err", err)
+			}
+			return
+		}
 		r.applyDigestOnSuccess(ctx, wh, items)
 		metrics.WebhookDeliveriesTotal.WithLabelValues("sent").Inc()
 		now := time.Now()

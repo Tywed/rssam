@@ -580,3 +580,17 @@ func TestHTTPDeliveryIDStableOnRetry(t *testing.T) {
 		t.Fatalf("delivery ids = %v", got)
 	}
 }
+
+func TestOnSuccessSkippedWhenSentStatusFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	l := storage.WebhookLog{ID: 1, WebhookID: 2, EntryID: 42, Status: "pending"}
+	dc := storage.WebhookDeliveryContext{Webhook: storage.Webhook{Enabled: true, URL: srv.URL, Kind: storage.WebhookKindHTTP}, Feed: storage.WebhookFeed{StoreMode: storage.StoreModeRelay}}
+	st := newMemWebhookDelivery(l, dc)
+	st.markErr = errors.New("db unavailable")
+	r := processTestRunner(st, 0)
+	r.processWebhookLog(context.Background(), l)
+	if len(st.deleted) != 0 || st.log(1).Status != "pending" {
+		t.Fatalf("deleted=%v status=%q", st.deleted, st.log(1).Status)
+	}
+}

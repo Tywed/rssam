@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ type memDigestStore struct {
 	items    []storage.WebhookDigestItem
 	peers    []storage.WebhookLog
 	peerReq  [][]int64
+	sentErr  error
 	sentIDs  []int64
 	failIDs  []int64
 	failDead bool
@@ -42,6 +44,9 @@ func (m *memDigestStore) LoadWebhookDigestContext(context.Context, int64, []int6
 func (m *memDigestStore) MarkWebhookLogsSent(_ context.Context, ids []int64, _ int, _ string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.sentErr != nil {
+		return m.sentErr
+	}
 	m.sentIDs = ids
 	return nil
 }
@@ -208,5 +213,18 @@ func TestBuildWebhookDigestOutbound_TemplateAndTruncation(t *testing.T) {
 	_ = json.Unmarshal(out.Body, &b)
 	if len(b["text"]) > 4096 || !strings.Contains(b["text"], "… ещё ") {
 		t.Fatalf("len=%d tail=%q", len(b["text"]), b["text"][len(b["text"])-30:])
+	}
+}
+
+func TestDigestSentFailureDoesNotApplyOnSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	ds := &memDigestStore{webhook: storage.Webhook{ID: 5, Enabled: true, URL: srv.URL, Kind: storage.WebhookKindHTTP, OnSuccessEntry: storage.WebhookOnSuccessMarkRead}, items: digestItems(), sentErr: errors.New("database unavailable")}
+	del := newMemWebhookDelivery(storage.WebhookLog{ID: 11}, storage.WebhookDeliveryContext{})
+	r := processTestRunner(del, 0)
+	r.WebhookDigest = ds
+	r.processWebhookDigest(context.Background(), storage.WebhookLog{ID: 11, WebhookID: 5, Peers: []int64{11, 12, 13}})
+	if len(del.read) != 0 || len(ds.sentIDs) != 0 {
+		t.Fatalf("read=%v sent=%v", del.read, ds.sentIDs)
 	}
 }
