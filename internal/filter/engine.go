@@ -155,8 +155,11 @@ func (e *Engine) matchEntry(entry storage.Entry, ctx MatchContext, filters []sto
 		if !matchesFeedScope(cf, ctx) {
 			continue
 		}
-		if strict && cf.hasQuery && ctx.QueryHits == nil {
-			return nil, ErrQueryRulesUnsupported
+		if cf.hasQuery && ctx.QueryHits == nil {
+			if strict {
+				return nil, ErrQueryRulesUnsupported
+			}
+			continue
 		}
 		mr := matchCompiled(entry, ctx, cf)
 		if !mr.Matched {

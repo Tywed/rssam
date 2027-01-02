@@ -416,3 +416,15 @@ func (m *stubQueryMatcher) MatchEntryQueries(_ context.Context, items []storage.
 	m.gotItems, m.gotQueries = items, queries
 	return m.rows, nil
 }
+
+func TestQueryUnknownNeverMatchesNegatedOrInverse(t *testing.T) {
+	for i, f := range []storage.Filter{
+		{ID: 100, Rules: []storage.FilterRule{{Field: "query", Pattern: "news", Negate: true}}},
+		{ID: 101, Inverse: true, Rules: []storage.FilterRule{{Field: "query", Pattern: "news"}}},
+	} {
+		got, err := New(Config{}).MatchEntry(storage.Entry{Title: "x"}, []storage.Filter{f})
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%d got=%+v err=%v", i, got, err)
+		}
+	}
+}

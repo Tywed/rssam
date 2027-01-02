@@ -95,3 +95,69 @@ func TestIntegrationRSSIdentityMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegrationRSSLateLegacyAndSharedURL(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := storage.NewPostgresPool(ctx, dsn, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err = migrations.Apply(ctx, pool, slog.Default()); err != nil {
+		t.Fatal(err)
+	}
+	s := storage.NewPostgresStore(pool)
+	for _, mode := range []string{storage.StoreModeFull, storage.StoreModeFiltered, storage.StoreModeRelay} {
+		t.Run(mode, func(t *testing.T) {
+			u, err := s.CreateUser(ctx, storage.CreateUserParams{Username: fmt.Sprintf("late_%s_%d", mode, time.Now().UnixNano()), PasswordHash: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.DeleteUser(ctx, u.ID)
+			doc := `<rss version="2.0"><channel><title>T</title><item><guid isPermaLink="false">id-a</guid><link>https://example.com/a</link></item></channel></rss>`
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, doc) }))
+			defer srv.Close()
+			f, err := s.CreateFeed(ctx, u.ID, storage.CreateFeedParams{FeedURL: srv.URL, FeedType: "rss", Title: "late", IntervalMinutes: 5, StoreMode: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, url := range []string{"https://example.com/a", "https://example.com/b"} {
+				if _, _, err = s.CreateEntries(ctx, f.ID, []storage.CreateEntryParams{{Hash: model.DedupHashFromURL(url), URL: url}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &FeedRefresher{Feeds: s, Entries: s, Dedup: s, Subscribers: s, Registry: reader.NewHandlerRegistry(reader.NewRSSHandler(reader.NewRSSFetcher(srv.Client(), "", nil, "")))}
+			if n, e := r.RefreshLoadedFeed(ctx, f); e != nil || n != 0 {
+				t.Fatalf("first %d %v", n, e)
+			}
+			f, err = s.GetFeedByID(ctx, f.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc = `<rss version="2.0"><channel><title>T</title><item><guid isPermaLink="false">id-b</guid><link>https://example.com/b</link></item></channel></rss>`
+			if n, e := r.RefreshLoadedFeed(ctx, f); e != nil || n != 0 {
+				t.Fatalf("old later %d %v", n, e)
+			}
+			f, err = s.GetFeedByID(ctx, f.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc = `<rss version="2.0"><channel><title>T</title><item><guid isPermaLink="false">id-c</guid><link>https://example.com/b</link></item></channel></rss>`
+			n, err := r.RefreshLoadedFeed(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == storage.StoreModeFull && n != 1 {
+				t.Fatalf("new GUID suppressed %d", n)
+			}
+			known, err := s.FilterKnownEntryHashes(ctx, f.ID, []string{model.DedupHashFromString("rss:guid:id-b"), model.DedupHashFromString("rss:guid:id-c")})
+			if err != nil || len(known) != 2 {
+				t.Fatalf("missing identities %v %v", known, err)
+			}
+		})
+	}
+}

@@ -45,6 +45,7 @@ func (r *FeedRefresher) processEntriesFiltered(
 	relay bool,
 	meta *storage.UpdateFeedRefreshMetaParams,
 	sanitize bool,
+	preKnown ...map[string]struct{},
 ) (inserted int, insertedEntries []storage.Entry, fresh int, metaStored bool, err error) {
 	if r.Dedup == nil {
 		return 0, nil, 0, false, fmt.Errorf("dedup store is not configured")
@@ -60,9 +61,16 @@ func (r *FeedRefresher) processEntriesFiltered(
 			hashes = append(hashes, e.Hash)
 		}
 	}
-	known, err := r.Dedup.FilterKnownEntryHashes(ctx, feedID, hashes)
-	if err != nil {
-		return 0, nil, 0, false, err
+	var known map[string]struct{}
+	if len(preKnown) > 0 {
+		known = preKnown[0]
+	}
+	if known == nil {
+		var err error
+		known, err = r.Dedup.FilterKnownEntryHashes(ctx, feedID, hashes)
+		if err != nil {
+			return 0, nil, 0, false, err
+		}
 	}
 
 	var toDedup []storage.FeedEntryDedupParams
@@ -122,7 +130,14 @@ func (r *FeedRefresher) processEntriesFiltered(
 				return 0, nil, 0, false, fmt.Errorf("evaluate query rules: %w", err)
 			}
 		} else {
-			queryHits[i] = r.queryHitsBestEffort(ctx, feedID, sf.filters, freshEntries)
+			items := make([]storage.QueryMatchItem, len(freshEntries))
+			for k, e := range freshEntries {
+				items[k] = filter.QueryItemFromEntry(e)
+			}
+			queryHits[i], err = filter.QueryHits(ctx, r.Queries, sf.filters, items)
+			if err != nil {
+				return 0, nil, 0, false, fmt.Errorf("evaluate query rules: %w", err)
+			}
 		}
 	}
 

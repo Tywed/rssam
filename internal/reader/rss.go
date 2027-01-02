@@ -23,10 +23,11 @@ import (
 )
 
 type FetchResult struct {
-	Entries      []bridge.Entry
-	ETag         string
-	LastModified string
-	NotModified  bool
+	Entries                 []bridge.Entry
+	ETag                    string
+	LastModified            string
+	NotModified             bool
+	ValidatorsAuthoritative bool
 	// MinNextCheck is the earliest time the source wants to be asked again
 	// (Cache-Control max-age, Expires or RSS <ttl>); zero when it said nothing.
 	MinNextCheck time.Time
@@ -329,11 +330,12 @@ func (f *RSSFetcher) FetchWith(ctx context.Context, p FetchParams) (FetchResult,
 	sum := bodyHash(body)
 	if p.BodyHash != "" && sum == p.BodyHash {
 		return FetchResult{
-			NotModified:  true,
-			ETag:         resp.Header.Get("ETag"),
-			LastModified: resp.Header.Get("Last-Modified"),
-			MinNextCheck: cacheFreshUntil(resp.Header, now),
-			BodyHash:     sum,
+			NotModified:             true,
+			ETag:                    resp.Header.Get("ETag"),
+			LastModified:            resp.Header.Get("Last-Modified"),
+			MinNextCheck:            cacheFreshUntil(resp.Header, now),
+			BodyHash:                sum,
+			ValidatorsAuthoritative: true,
 		}, nil
 	}
 
@@ -346,7 +348,20 @@ func (f *RSSFetcher) FetchWith(ctx context.Context, p FetchParams) (FetchResult,
 
 	out := make([]bridge.Entry, 0, len(parsed.Items))
 	for _, it := range parsed.Items {
-		out = append(out, normalizeItem(it))
+		entry := normalizeItem(it) // hash the original identity for compatibility
+		if resp.Request != nil && resp.Request.URL != nil {
+			if it != nil && strings.TrimSpace(it.Link) != "" {
+				if resolved := resolveHTTPURL(resp.Request.URL, entry.URL); resolved != "" {
+					entry.URL = resolved
+				}
+			}
+			for i := range entry.Enclosures {
+				if resolved := resolveHTTPURL(resp.Request.URL, entry.Enclosures[i].URL); resolved != "" {
+					entry.Enclosures[i].URL = resolved
+				}
+			}
+		}
+		out = append(out, entry)
 	}
 
 	minNext := cacheFreshUntil(resp.Header, now)
@@ -354,13 +369,14 @@ func (f *RSSFetcher) FetchWith(ctx context.Context, p FetchParams) (FetchResult,
 		minNext = ttl
 	}
 	return FetchResult{
-		Entries:      out,
-		ETag:         resp.Header.Get("ETag"),
-		LastModified: resp.Header.Get("Last-Modified"),
-		NotModified:  false,
-		MinNextCheck: minNext,
-		NewURL:       redirects.permanentDestination(resp),
-		BodyHash:     sum,
+		Entries:                 out,
+		ETag:                    resp.Header.Get("ETag"),
+		LastModified:            resp.Header.Get("Last-Modified"),
+		NotModified:             false,
+		MinNextCheck:            minNext,
+		NewURL:                  redirects.permanentDestination(resp),
+		BodyHash:                sum,
+		ValidatorsAuthoritative: true,
 	}, nil
 }
 

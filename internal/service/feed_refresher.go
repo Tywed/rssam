@@ -371,11 +371,13 @@ func (r *FeedRefresher) refreshLoaded(ctx context.Context, feed storage.Feed, ma
 
 	etag := strings.TrimSpace(res.ETag)
 	lastMod := strings.TrimSpace(res.LastModified)
-	if etag == "" {
-		etag = feed.ETag
-	}
-	if lastMod == "" {
-		lastMod = feed.LastModified
+	if !res.ValidatorsAuthoritative {
+		if etag == "" {
+			etag = feed.ETag
+		}
+		if lastMod == "" {
+			lastMod = feed.LastModified
+		}
 	}
 	next := r.nextCheckAfterPoll(ctx, feed, now, res.MinNextCheck)
 	silentNext, silent := r.silentNextCheck(feed, now, next)
@@ -551,55 +553,131 @@ func (r *FeedRefresher) storeFetched(ctx context.Context, feed storage.Feed, sub
 	if sanitized {
 		reader.SanitizeEntries(fetched)
 	}
-	// On the first RSS poll after the identity upgrade, seed new identity
-	// hashes only for items already known under their old keys. Recording
-	// these aliases first is safe even if the subsequent poll transaction
-	// fails: they represent items already delivered or explicitly deduped.
-	var legacy []string
-	for _, e := range fetched {
-		if e.LegacyHash != "" && e.LegacyHash != e.Hash {
-			legacy = append(legacy, e.LegacyHash)
-		}
-	}
-	if len(legacy) > 0 {
-		if r.Dedup == nil {
-			return 0, nil, false, fmt.Errorf("dedup store required for RSS identity transition")
-		}
-		known, e := r.Dedup.FilterKnownEntryHashes(ctx, feed.ID, legacy)
-		if e != nil {
-			return 0, nil, false, fmt.Errorf("check legacy RSS identities: %w", e)
-		}
-		aliases := make([]storage.FeedEntryDedupParams, 0, len(known))
-		claimed := make(map[string]bool, len(known))
-		for _, item := range fetched {
-			if item.Hash != item.LegacyHash && item.LegacyHash != "" {
-				if _, ok := known[item.LegacyHash]; ok && !claimed[item.LegacyHash] {
-					// The old scheme could store only one item per legacy key.
-					// Never suppress every new GUID that shares that key.
-					claimed[item.LegacyHash] = true
-					aliases = append(aliases, storage.FeedEntryDedupParams{Hash: item.Hash})
-				}
-			}
-		}
-		if len(aliases) > 0 {
-			if _, e := r.Dedup.RecordFeedEntryDedup(ctx, feed.ID, aliases); e != nil {
-				return 0, nil, false, fmt.Errorf("save legacy RSS identities: %w", e)
-			}
-		}
-	}
+
 	entries := reader.ApplyFeedRules(fetched, feed.BlockedRules, feed.KeepRules)
 	entries = reader.ApplyURLRewriteRules(entries, feed.RewriteRules)
 	h := itemSetHash(entries)
 	if h != "" && h == feed.ItemsHash {
 		return 0, nil, false, nil
 	}
+	// Legacy keys remain useful after the first upgraded poll: old items may
+	// reappear later. A compact claim key assigns each old URL identity at
+	// most once; no new-ID gets lost merely because it shares that URL.
+	var rssKnown map[string]struct{}
+	var hashes []string
+	var legacyKeys []string
+	for _, e := range fetched {
+		if e.LegacyHash != "" && e.LegacyHash != e.Hash {
+			hashes = append(hashes, e.LegacyHash)
+			legacyKeys = append(legacyKeys, e.LegacyHash)
+		}
+	}
+	if len(hashes) > 0 {
+		for _, e := range fetched {
+			if e.Hash != "" {
+				hashes = append(hashes, e.Hash)
+			}
+		}
+		if r.Dedup == nil {
+			return 0, nil, false, fmt.Errorf("dedup store required for RSS identity transition")
+		}
+		known, e := r.Dedup.FilterKnownEntryHashes(ctx, feed.ID, hashes)
+		rssKnown = known
+		if e != nil {
+			return 0, nil, false, fmt.Errorf("check RSS identities: %w", e)
+		}
+		oldKeys := legacyKeys[:0]
+		for _, key := range legacyKeys {
+			if _, ok := known[key]; ok {
+				oldKeys = append(oldKeys, key)
+			}
+		}
+		if len(oldKeys) > 0 {
+			claims, ok := r.Dedup.(storage.RSSLegacyClaims)
+			if !ok {
+				return 0, nil, false, fmt.Errorf("RSS legacy claim store is not configured")
+			}
+			recorded, e := claims.KnownRSSLegacyClaims(ctx, feed.ID, oldKeys)
+			if e != nil {
+				return 0, nil, false, fmt.Errorf("read RSS legacy claims: %w", e)
+			}
+			claimed := map[string]bool{}
+			// Known V2 IDs already occupy the legacy key, even when their order
+			// in the upstream document changes.
+			for _, item := range fetched {
+				if item.LegacyHash == "" || item.Hash == item.LegacyHash {
+					continue
+				}
+				_, old := known[item.LegacyHash]
+				_, seen := known[item.Hash]
+				_, marked := recorded[item.LegacyHash]
+				if marked || (old && seen) {
+					claimed[item.LegacyHash] = true
+				}
+			}
+			var newClaims []storage.RSSLegacyClaim
+			markerIndex := map[string]int{}
+			for _, item := range fetched {
+				if item.LegacyHash == "" || item.Hash == item.LegacyHash {
+					continue
+				}
+				if _, old := known[item.LegacyHash]; !old {
+					continue
+				}
+				if _, marked := recorded[item.LegacyHash]; marked {
+					continue
+				}
+				idx, exists := markerIndex[item.LegacyHash]
+				if !exists {
+					idx = len(newClaims)
+					markerIndex[item.LegacyHash] = idx
+					newClaims = append(newClaims, storage.RSSLegacyClaim{LegacyHash: item.LegacyHash})
+				}
+				if !claimed[item.LegacyHash] {
+					newClaims[idx].AliasHash = item.Hash
+					claimed[item.LegacyHash] = true
+				}
+			}
+			if len(newClaims) > 0 {
+				won, e := claims.SaveRSSLegacyClaims(ctx, feed.ID, newClaims)
+				if e != nil {
+					return 0, nil, false, fmt.Errorf("save RSS identity aliases: %w", e)
+				}
+				wonSet := map[string]bool{}
+				for _, key := range won {
+					wonSet[key] = true
+				}
+				var lostAliases []string
+				for _, claim := range newClaims {
+					if claim.AliasHash == "" {
+						continue
+					}
+					if wonSet[claim.LegacyHash] {
+						rssKnown[claim.AliasHash] = struct{}{}
+					} else {
+						lostAliases = append(lostAliases, claim.AliasHash)
+					}
+				}
+				if len(lostAliases) > 0 {
+					again, e := r.Dedup.FilterKnownEntryHashes(ctx, feed.ID, lostAliases)
+					if e != nil {
+						return 0, nil, false, fmt.Errorf("recheck RSS identity claims: %w", e)
+					}
+					for key := range again {
+						rssKnown[key] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	meta.ItemsHash = &h
 	mode := r.storeMode(feed)
 	if mode == storage.StoreModeFull && !sanitized {
 		reader.SanitizeEntries(entries)
 	}
 	if mode != storage.StoreModeFull {
-		inserted, insertedEntries, meta.NewEntries, metaStored, err = r.processEntriesFiltered(ctx, feed, subs, entries, mode == storage.StoreModeRelay, meta, !sanitized)
+		inserted, insertedEntries, meta.NewEntries, metaStored, err = r.processEntriesFiltered(ctx, feed, subs, entries, mode == storage.StoreModeRelay, meta, !sanitized, rssKnown)
 	} else if w, ok := r.Entries.(entryMetaWriter); ok {
 		inserted, insertedEntries, err = w.CreateEntriesWithRefreshMeta(ctx, feed.ID, entries, *meta)
 		meta.NewEntries = inserted

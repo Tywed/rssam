@@ -39,7 +39,9 @@ type FetchResponse struct {
 	ETag         string
 	LastModified string
 	NotModified  bool
-	BridgeState  BridgeState
+	// ValidatorsAuthoritative is true for an HTTP 200 representation, including an unchanged body.
+	ValidatorsAuthoritative bool
+	BridgeState             BridgeState
 	// MinNextCheck: see FetchResult.MinNextCheck.
 	MinNextCheck time.Time
 	// NewURL: see FetchResult.NewURL.

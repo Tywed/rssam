@@ -11,6 +11,7 @@ import (
 type memDedupStore struct {
 	recorded []storage.FeedEntryDedupParams
 	known    map[string]struct{}
+	claims   map[string]struct{}
 }
 
 func (m *memDedupStore) FilterKnownEntryHashes(_ context.Context, _ int64, hashes []string) (map[string]struct{}, error) {
@@ -35,6 +36,35 @@ func (m *memDedupStore) RecordFeedEntryDedup(_ context.Context, _ int64, items [
 		m.known[it.Hash] = struct{}{}
 	}
 	return len(items), nil
+}
+
+func (m *memDedupStore) KnownRSSLegacyClaims(_ context.Context, _ int64, keys []string) (map[string]struct{}, error) {
+	out := map[string]struct{}{}
+	for _, k := range keys {
+		if _, ok := m.claims[k]; ok {
+			out[k] = struct{}{}
+		}
+	}
+	return out, nil
+}
+func (m *memDedupStore) SaveRSSLegacyClaims(ctx context.Context, id int64, claims []storage.RSSLegacyClaim) ([]string, error) {
+	if m.claims == nil {
+		m.claims = map[string]struct{}{}
+	}
+	var won []string
+	var aliases []storage.FeedEntryDedupParams
+	for _, c := range claims {
+		if _, ok := m.claims[c.LegacyHash]; ok {
+			continue
+		}
+		m.claims[c.LegacyHash] = struct{}{}
+		won = append(won, c.LegacyHash)
+		if c.AliasHash != "" {
+			aliases = append(aliases, storage.FeedEntryDedupParams{Hash: c.AliasHash})
+		}
+	}
+	_, err := m.RecordFeedEntryDedup(ctx, id, aliases)
+	return won, err
 }
 
 func (m *memDedupStore) StripEntryPayloadAfterWebhook(context.Context, int64, int64) error {

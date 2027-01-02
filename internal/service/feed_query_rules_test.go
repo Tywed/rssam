@@ -76,7 +76,7 @@ func TestProcessEntriesDedupOnly_QueryRuleBatched(t *testing.T) {
 	}
 }
 
-func TestProcessEntriesDedupOnly_QueryRuleWithoutMatcherKeepsRegexRules(t *testing.T) {
+func TestProcessEntriesDedupOnly_QueryRuleWithoutMatcherFailsWithoutDedup(t *testing.T) {
 	dedup := &memDedupStore{}
 	entries := &memEntryCreate{}
 	filters := &memFilterList{filters: []storage.Filter{
@@ -90,11 +90,8 @@ func TestProcessEntriesDedupOnly_QueryRuleWithoutMatcherKeepsRegexRules(t *testi
 		{Title: "oil", Hash: "h1", Content: "нефть"},
 		{Title: "gas", Hash: "h2", Content: "нефть"},
 	}, false, &storage.UpdateFeedRefreshMetaParams{}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if inserted != 1 || len(entries.created) != 1 || entries.created[0].Hash != "h1" {
-		t.Fatalf("regex filter must still work without a query matcher: inserted=%d created=%+v", inserted, entries.created)
+	if err == nil || inserted != 0 || len(entries.created) != 0 || len(dedup.recorded) != 0 {
+		t.Fatalf("must retry without storing, err=%v inserted=%d created=%v dedup=%v", err, inserted, entries.created, dedup.recorded)
 	}
 }
 

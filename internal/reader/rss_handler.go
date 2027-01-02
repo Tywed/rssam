@@ -59,21 +59,18 @@ func (h *RSSHandler) Fetch(ctx context.Context, req FetchRequest) (FetchResponse
 	}
 	state := req.BridgeState
 	if !res.NotModified && res.BodyHash != "" {
-		if prev.IdentityV2 {
-			for i := range res.Entries {
-				res.Entries[i].LegacyHash = ""
-			}
-		}
+
 		state = state.With(FeedTypeRSS, bridge.EncodeState(rssState{Body: res.BodyHash, IdentityV2: true}))
 	}
 	return FetchResponse{
-		Entries:      res.Entries,
-		ETag:         res.ETag,
-		LastModified: res.LastModified,
-		NotModified:  res.NotModified,
-		BridgeState:  state,
-		MinNextCheck: res.MinNextCheck,
-		NewURL:       res.NewURL,
+		Entries:                 res.Entries,
+		ETag:                    res.ETag,
+		LastModified:            res.LastModified,
+		NotModified:             res.NotModified,
+		ValidatorsAuthoritative: res.ValidatorsAuthoritative,
+		BridgeState:             state,
+		MinNextCheck:            res.MinNextCheck,
+		NewURL:                  res.NewURL,
 	}, nil
 }
 

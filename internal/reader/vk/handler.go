@@ -98,49 +98,74 @@ func (h *Handler) fetch(ctx context.Context, feedURL string, st FetchState) (Fet
 	lastEnd := st.LastEndTime
 	win := ComputeTimeWindow(lastEnd, h.config().DefaultLookback, h.config().Overlap, now)
 
-	// Follow VK's opaque next_from token, retaining the original time window.
-	// If the limit is reached or a token repeats, fail without advancing the
-	// cursor rather than permanently skip an unseen page.
+	// Split only overflowing windows, retaining a hard request budget. All
+	// subwindows must succeed before the high-water cursor advances.
 	const maxSearchPages = 10
-	next := ""
-	seen := map[string]bool{}
-	var entries []bridge.Entry
-	for page := 0; page < maxSearchPages; page++ {
-		body, apiErr, err := h.client.Search(ctx, SearchParams{
-			Query: query, Count: h.config().DefaultCount,
-			StartTime: win.StartTime, EndTime: win.EndTime, StartFrom: next,
-		})
-		if err != nil {
-			return FetchResult{}, err
-		}
-		if apiErr != nil {
-			if apiErr.ErrorCode == 6 {
-				until := now.Add(h.config().RateLimitCooldown)
-				st.RateLimitedUntil = &until
-				h.setQueryRateLimit(query, until)
-				return FetchResult{State: st}, fmt.Errorf("vk: rate limited (error %d)", apiErr.ErrorCode)
+	const maxSearchRequests = 40
+	requests := 0
+	count := min(h.config().DefaultCount, 100)
+	var fetchWindow func(int64, int64) ([]bridge.Entry, error)
+	fetchWindow = func(start, end int64) ([]bridge.Entry, error) {
+		next := ""
+		seen := map[string]bool{}
+		var entries []bridge.Entry
+		for page := 0; page < maxSearchPages; page++ {
+			requests++
+			if requests > maxSearchRequests {
+				return nil, fmt.Errorf("vk: search request budget exhausted")
 			}
-			return FetchResult{}, mapAPIError(apiErr, now, h.config().RateLimitCooldown)
-		}
-		ownerNames := buildOwnerNames(body.Profiles, body.Groups)
-		for _, post := range body.Items {
-			// The overlapping time window intentionally reaches before the
-			// cursor: storage dedup, not timestamp, identifies old posts.
-			entries = append(entries, entryFromPost(post, ownerNames))
-		}
-		if body.NextFrom == "" {
-			// VK may stop exposing further results at its search cap. A full
-			// last allowed page is ambiguous, so do not advance the cursor.
-			if page == maxSearchPages-1 && len(body.Items) >= h.config().DefaultCount {
-				return FetchResult{}, fmt.Errorf("vk: search pagination limit reached")
+			body, apiErr, err := h.client.Search(ctx, SearchParams{Query: query, Count: count, StartTime: start, EndTime: end, StartFrom: next})
+			if err != nil {
+				return nil, err
 			}
-			break
+			if apiErr != nil {
+				if apiErr.ErrorCode == 6 {
+					until := now.Add(h.config().RateLimitCooldown)
+					st.RateLimitedUntil = &until
+					h.setQueryRateLimit(query, until)
+					return nil, fmt.Errorf("vk: rate limited (error %d)", apiErr.ErrorCode)
+				}
+				return nil, mapAPIError(apiErr, now, h.config().RateLimitCooldown)
+			}
+			ownerNames := buildOwnerNames(body.Profiles, body.Groups)
+			for _, post := range body.Items {
+				entries = append(entries, entryFromPost(post, ownerNames))
+			}
+			fullLimit := page == maxSearchPages-1 && (body.NextFrom != "" || len(body.Items) >= count)
+			if fullLimit {
+				// Inclusive boundaries intentionally overlap at midpoint;
+				// entry hashes deduplicate the shared boundary safely.
+				if end-start <= 1 {
+					return nil, fmt.Errorf("vk: search cannot safely split saturated time window")
+				}
+				mid := start + (end-start)/2
+				left, e := fetchWindow(start, mid)
+				if e != nil {
+					return nil, e
+				}
+				right, e := fetchWindow(mid, end)
+				if e != nil {
+					return nil, e
+				}
+				return append(left, right...), nil
+			}
+			if body.NextFrom == "" {
+				return entries, nil
+			}
+			if seen[body.NextFrom] {
+				return nil, fmt.Errorf("vk: repeated pagination token")
+			}
+			seen[body.NextFrom] = true
+			next = body.NextFrom
 		}
-		if seen[body.NextFrom] || page == maxSearchPages-1 {
-			return FetchResult{}, fmt.Errorf("vk: search pagination incomplete")
+		return nil, fmt.Errorf("vk: search pagination incomplete")
+	}
+	entries, err := fetchWindow(win.StartTime, win.EndTime)
+	if err != nil {
+		if st.RateLimitedUntil != nil {
+			return FetchResult{State: st}, err
 		}
-		seen[body.NextFrom] = true
-		next = body.NextFrom
+		return FetchResult{}, err
 	}
 
 	st.LastEndTime = win.EndTime

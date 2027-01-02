@@ -134,6 +134,22 @@ func (f *RSSFetcher) discoverOnce(ctx context.Context, rawURL string, useProxy, 
 // looksLikeHTML sniffs the body first (feeds are often served as text/html)
 // and trusts the Content-Type only when the body gives no signal.
 func looksLikeHTML(head []byte, contentType string) bool {
+	// Only decode the bounded sniff prefix, never the whole response here.
+	if len(head) >= 2 && ((head[0] == 0xff && head[1] == 0xfe) || (head[0] == 0xfe && head[1] == 0xff)) {
+		little := head[0] == 0xff
+		decoded := make([]byte, 0, len(head)/2)
+		for i := 2; i+1 < len(head); i += 2 {
+			a, b := head[i], head[i+1]
+			if !little {
+				a, b = b, a
+			}
+			if b != 0 {
+				break
+			}
+			decoded = append(decoded, a)
+		}
+		head = decoded
+	}
 	trimmed := bytes.TrimLeft(head, " \t\r\n\xef\xbb\xbf")
 	lower := bytes.ToLower(trimmed)
 	switch {
